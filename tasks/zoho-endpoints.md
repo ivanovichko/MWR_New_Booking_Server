@@ -438,10 +438,104 @@ alongside the helpdesk system domains.
 | create | `POST /contacts` | only `lastName` is mandatory (`422 /lastName:missing` on an empty body) |
 | repoint | `PATCH /tickets/{id}` | `{contactId, email}` |
 
-**Contact names are never written.** They are cosmetic and may have been curated;
-the name is only used when creating a contact that does not exist yet.
+**Contact names ARE written, onto the linked contact only** (changed 2026-09-16).
+The old rule was "never write names — they are cosmetic and may have been
+curated". That held while the sync merely repointed a ticket at an existing
+contact. It stopped holding once the contact carrying the conversation is the one
+the sync just inserted: a placeholder record is named after the mailbox the mail
+was relayed through, so an agent replying to a contact called
+"member@traveladvantage.com" cannot tell who they are writing to.
+
+`PATCH /contacts/{id} {firstName, lastName}` is applied to that one contact and
+nothing else. `lastName` is mandatory on a contact, so it is never blanked — it
+falls back to the first name the same way creation does. A name that already
+matches is left alone, and a failure is logged and swallowed: a cosmetic name
+must never fail the address repoint.
 
 Automatic reassignment runs only when the ticket currently sits on a placeholder
 contact — the genuinely broken state — and only when the member was identified
 from a booking, an exact email match, or an explicit agent pick. Everything else
 waits for the button.
+
+
+## The native reply composer — measured 2026-09-16
+
+### To comes from `ticket.email`
+
+Not the contact record, not the thread. Proven on #133346, a migrated ticket
+where all three disagree:
+
+| source | value |
+|---|---|
+| `ticket.email` | `traveladvantagecommember@mwrlife.freshdesk.com` |
+| `contact.email` | `elevaci86@gmail.com` |
+| **composer To** | `traveladvantagecommember@mwrlife.freshdesk.com` |
+
+Opening the composer fires exactly one Desk read, `GET /tickets/{id}`.
+
+`PATCH /tickets/{id} {email}` **persists** — verified end to end on a live
+ticket (`before` → `probe@example.com` → restored), not merely "the body
+validated against a fake id". But Desk reads `ticket.email` once at page load and
+never again, so a composer opened after the PATCH still addresses the old
+recipient. That staleness, not the write, was the bug.
+
+### Composer anchors
+
+Semantic suffixes, per the DOM anchoring rule. Build hashes are never matched.
+
+| anchor | what |
+|---|---|
+| `-composebox-composeRow` | one recipient row (From / To / Cc) |
+| `-emailtag-item` | one recipient chip |
+| `-tag-text` | the address inside a chip |
+| `-tag-close` | a real `<button>` that removes the chip |
+| `-tokenlist-placeholder` | the row's address input |
+| `iframe.KB_Editor_iframe` | the reply body — same-origin, `contentDocument` editable |
+
+**Drive the chips, never write their text.** React owns them: setting `-tag-text`
+directly changes what the agent SEES without changing what Desk SENDS, which is
+strictly worse than a stale address. Verified working:
+
+- **add** — focus `-tokenlist-placeholder`, set `.value` through the
+  `HTMLInputElement.prototype` setter (React swallows a direct assignment as a
+  no-op), fire `input`, then Enter as `keydown`/`keypress`/`keyup`. A chip
+  appears.
+- **remove** — `.click()` the chip's `-tag-close` button.
+
+The input only materialises once the row has been focused, and a bare
+`row.click()` is not enough — dispatch `mousedown`/`mouseup`/`click`.
+
+Target chips by **matching the exact stale address**, never by row position. That
+is what keeps the repair off the From row (which carries a configured MWR
+address, never the customer's) and off a Cc the agent added by hand.
+
+### The quoted block
+
+Desk pastes the quoted history into the body under a divider:
+
+```
+---- on Wed, 16 Sep 2026 10:04:11 +0200 "MWR Life Support"<support@mwrlife.com> wrote ----
+```
+
+**"Prefaced by `----`" is not a safe rule.** One real body carries three dash
+runs — measured on #587984 at lines 5, 20 and 80: the live signature's own
+32-dash rule, the divider, and the quoted copy's rule. Cutting at the first line
+starting with `----` deletes the agent's phone list and
+`member@traveladvantage.com`. Match the divider shape:
+
+```js
+/^\s*-{3,}\s*on\b.*\bwrote\s*-{3,}\s*$/i
+```
+
+In the DOM it is clean: the divider is its own top-level child of the editor
+body, the quoted message follows it, and everything before it is the agent's
+typing area and signature. So the strip is "find that child, remove it and every
+sibling after it". Do not mark the frame done when no divider is found — the body
+may still be filling in.
+
+### Not an option: the org setting
+
+Setup → Channels → Email → Advanced Configuration answers **"You do not have
+permission to access this page"** on an agent account. Whatever quote setting
+lives there cannot be read or flipped from here, which is why the overlay owns
+this.

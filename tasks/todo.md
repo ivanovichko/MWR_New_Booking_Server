@@ -1,3 +1,149 @@
+# Session 24b — TA added a column; every index past 27 was off by one
+
+Reported as "Check-In — Kagoshima, instead of the date, on the hotel modal
+preview". The city was landing in the date field.
+
+## Cause
+
+TA inserted **column 27 "Cruise Supplier Net"** into the bookings DataTable. The
+table is now 46 wide; `parseDataRow` was written against the 45-wide layout, so
+every index from 27 up was one too low and each field held its neighbour's value.
+`checkIn` (old 36) read the destination city (real 36), which is the symptom that
+got noticed.
+
+Confirmed against the live table on 2026-09-16 — headers read off
+`table thead th`, and a real Kagoshima hotel row pulled from the list endpoint:
+`35` Japan, `36` Kagoshima, `37` check-in, `38` check-out, `45` voucher.
+
+## Not just the date
+
+The same shift ran through the pricing block, where wrong values look entirely
+plausible and would never have been reported:
+
+| field | was reading | now |
+|---|---|---|
+| `netPlusFactor` | 27 Cruise Supplier Net | 28 |
+| `pAndL` | 28 NET + Factor | 29 |
+| `turboDiscount` | 29 P&L | 30 |
+| `membershipPrice` | 31 Price Update in Revalidation | 32 |
+| `tripProtectionPrice` | 32 Membership Price | 33 |
+| `healthInsurancePrice` | 33 Trip Protection | 34 |
+| `destinationCountry` | 34 Health Insurance | 35 |
+| `destinationCity` | 35 Destination Country | 36 |
+| `checkIn` | 36 Destination City | **37** |
+| `checkOut` | 37 Check In | 38 |
+| `locationFrom` … `returnLocationTo` | 38–41 | 39–42 |
+| `voucherUrl` | 44 | 45 |
+
+## Done
+
+- [x] `parseDataRow` re-derived from the live headers. 0–26 verified unaffected
+      and left alone; 27+ shifted; `cruiseSupplierNet` added at 27 so the new
+      column is named rather than skipped.
+- [x] `buildDataTableParams` declares 0–45 (was 0–44), and its non-orderable set
+      updated from the live table.
+- [x] Comment on `parseDataRow` naming the source of truth for the next drift.
+- [x] `reservationHistoryList` (server.js, the Member card's Reservations tab)
+      checked in the same pass — still 11 columns, `9`/`10` still the dates.
+      **Unaffected, no change.**
+
+## Verified
+
+Corrected parser run against the real Kagoshima row: `checkIn` →
+"September 16, 2026", `destinationCity` → "Kagoshima", `destinationCountry` →
+"Japan", `voucherUrl` → the href, and the fields that should be empty come back
+`null` rather than a neighbour's value. 16/16.
+
+Independent confirmation of the insertion point: the live non-orderable set
+`[0,9,10,19,24,25,26,27,28,30,31,38,39,40]` is exactly the stale one with +1
+applied from 27 up, plus 27 itself.
+
+## Not verified
+
+Not run against the deployed backend — there is no `.env` locally, so
+`fetchAndCacheBooking` was exercised only through `parseDataRow` with the real
+row, not end to end. **Cached bookings in the DB were parsed with the old map and
+are still wrong**; they will not self-correct on read. Worth clearing the booking
+cache, or at least the rows written since TA added the column.
+
+# Session 24 — Native reply composer: recipient, contact name, quoted text
+
+Three fixes to what the agent sees when they hit Desk's own Reply button. Every
+claim below was measured live on 2026-09-16, not inferred; the mechanics are
+recorded in `tasks/zoho-endpoints.md` under "The native reply composer".
+
+## What was actually wrong
+
+The reported symptom was "I insert a contact, hit native Reply, it still goes to
+the old address — we probably need to update two places."
+
+Diagnosis found the first half of that wrong and the second half right:
+
+- **The composer's To comes from `ticket.email`.** Not the contact record, not
+  the thread. Proven on #133346, a migrated ticket where all three disagree.
+- **`syncTicketContact` was already writing the right field, and the write
+  persists.** Verified end to end on a live ticket, not just "the body validated
+  against a fake id".
+- **Desk reads `ticket.email` once, at page load, and never again.** So a
+  composer opened after the PATCH still addresses the old recipient. The
+  staleness was the whole bug — hence a second place to fix, in the composer.
+
+## Done
+
+- [x] `syncTicketContact` verifies its own write — re-GET after the PATCH and
+      compare `email`. A PATCH that did not stick now reports it and says to set
+      the address by hand, instead of toasting success over a reply aimed at the
+      wrong customer. Guards a regression; not a known fault.
+- [x] Composer recipient repair. `queueRecipientFix(stale, fresh)` on a
+      successful email PATCH; a 500ms watcher swaps the chip when a composer
+      appears. Self-correcting — it does not matter *why* Desk is stale.
+- [x] Contact name written onto the inserted/linked contact, that one only
+      (`PATCH /contacts/{id} {firstName, lastName}`). Reverses the standing
+      "names are never written" rule — `tasks/zoho-endpoints.md` updated with
+      why.
+- [x] Quoted block stripped from the reply body on every composer open.
+- [x] Userscript `@version` → 0.21.0.
+
+## Two traps worth keeping
+
+**"The quote is always prefaced by `----`" is not a safe rule.** A real reply
+body carries *three* dash runs — measured on #587984 at lines 5, 20 and 80: the
+live signature's own 32-dash rule, the quote divider, and the quoted copy's rule.
+Cutting at the first line starting with `----` deletes the agent's phone list and
+`member@traveladvantage.com`. The match is the divider shape,
+`/^\s*-{3,}\s*on\b.*\bwrote\s*-{3,}\s*$/i`, and the cut is "that top-level child
+of the editor body plus every sibling after it".
+
+**Never write chip text.** React owns the recipient chips. Setting `-tag-text`
+directly changes what the agent SEES without changing what Desk SENDS — strictly
+worse than the stale address. The repair drives the row's own input and the
+chip's own close button, and it **confirms the new chip rendered before removing
+the old one**, so a failed add leaves the old recipient plus a warning rather
+than a composer addressed to nobody.
+
+Targeting is by exact stale address, never row position — that is what keeps the
+repair off the From row and off a Cc the agent added by hand.
+
+## Verified
+
+- Quote regex against all three measured dash runs plus six other shapes — all
+  pass; signature, phone list and address survive the cut.
+- Cut index against the measured DOM children of `iframe.KB_Editor_iframe` —
+  lands on the divider child, keeps 0–3, removes 4–6.
+- Swap ordering across four cases: add works → swapped; add fails → stale kept,
+  never empty; From row → untouched; both already present → swapped.
+- Add and remove both exercised against the live composer during diagnosis
+  (chip created via `-tokenlist-placeholder` + Enter, removed via `-tag-close`),
+  probe chips cleaned up and the draft cancelled.
+
+## Not verified
+
+The assembled flow has not been run end to end in a browser — the sandbox blocks
+writes to the production helpdesk, so `syncTicketContact` → composer repair was
+never exercised as one sequence against a real ticket. The pieces were each
+confirmed live; their composition was not. Worth one real run before relying on
+it.
+
 # Session 23 — AI deprecated and disconnected
 
 Zoho Desk ships AI out of the box, so the Groq booking-reference extraction and

@@ -11,3 +11,8 @@ ZET-debug.log
 # Tampermonkey @require cache files generated next to the userscript
 frontend/*-marked.min.js
 frontend/*.requires.json
+
+# Teammate Desk helper userscripts - kept on disk for testing, not ours to version.
+# Script 3 (hide quoted reply) is known-broken: display:none leaves the quote in
+# the sent payload - see memory project_zoho_display_none_quote_sent.md
+frontend/helper-scripts/
