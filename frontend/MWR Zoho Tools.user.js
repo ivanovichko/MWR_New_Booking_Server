@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWR Zoho Tools
 // @namespace    https://traveladvantage.com
-// @version      0.27.0
+// @version      0.30.0
 // @description  TA booking tools for Zoho Desk — booking panel, duplicates, notes, supplier email, chat translation
 // @match        https://desk.zoho.com/agent/*
 // @grant        GM_xmlhttpRequest
@@ -384,7 +384,27 @@
     if (document.getElementById('taStyles')) return;
     const style = document.createElement('style');
     style.id = 'taStyles';
-    style.textContent = '@keyframes ta-spin{to{transform:rotate(360deg)}}';
+    // Cards are solid while in use and fade to 70% once the pointer has been off
+    // one for 5 seconds; coming back turns it solid again after 0.3s, so a cursor
+    // just passing over does nothing. Both are transition *delays*: the resting
+    // rule's delay is the fade-out wait, the :hover rule's is the re-entry wait.
+    // Typing inside keeps a card solid. A card is born `ta-fresh` (solid) so a
+    // new rail starts visible and fades on the same 5-second clock.
+    // A collapsed card shrinks to its header text, which then shows its summary.
+    style.textContent = [
+      '@keyframes ta-spin{to{transform:rotate(360deg)}}',
+      // The rail box itself ignores the pointer (see injectPanels); cards take it.
+      '.ta-card{opacity:.7;transition:opacity .25s ease 5s;pointer-events:auto}',
+      '.ta-card.ta-fresh{opacity:1}',
+      '.ta-card:hover{opacity:1;transition:opacity .15s ease .3s}',
+      '.ta-card:focus-within{opacity:1;transition:opacity .15s ease 0s}',
+      '.ta-card .ta-card-summary{display:none}',
+      '.ta-card.ta-collapsed .ta-card-summary{display:inline}',
+      // max-content, not auto: Booking is in normal flow and auto would stretch
+      // it back to the rail's width.
+      `.ta-card.ta-collapsed{width:max-content!important;max-width:${CARD_WIDTH}px}`,
+      '.ta-card.ta-collapsed>.ta-card-header{border-bottom:none!important}',
+    ].join('');
     (document.head || document.documentElement).appendChild(style);
   }
 
@@ -574,67 +594,81 @@
   }
 
   // ===== RAIL LAYOUT =====
-  // TA Booking is the anchor; the other cards dock to its top, left, right or
-  // bottom, stacking with whatever is already docked on that side. Dragging
-  // Booking's header moves the whole constellation. Dragging a docked card's
-  // header lifts it and a dashed placeholder shows where it will dock — the
-  // side is decided by where the cursor is relative to Booking, the slot by the
-  // cursor against the cards already on that side.
+  // TA Booking is the anchor. TA Member, Ticket and Other tickets dock to its
+  // left or right edge and slide freely up and down along it: each remembers the
+  // height it was dropped at, measured from Booking's top. Panels on the same
+  // side never overlap — a lower one is pushed down to sit 10px under the one
+  // above it, and drifts back toward its own spot when that one shrinks or
+  // collapses. Dragging Booking's header moves everything.
   //
-  // #taRail is a fixed 3x3 grid (top / left·BOOKING·right / bottom). `anchor`
-  // is Booking's own top-left on screen, and the grid is re-positioned around
-  // it whenever anything changes size, so Booking stays put while a docked card
-  // loads, collapses, or the top stack grows upward.
+  // #taRail is exactly Booking's box (Booking is its only in-flow child) and the
+  // docked cards are absolutely positioned off its edges, so nothing a docked
+  // card does — loading, collapsing, moving — can shift Booking.
   //
   // 📌 pins the whole layout: saved in GM storage, restored on every page and
   // ticket, and every drag is locked. Unpinned, changes last the page session.
   const RAIL_LAYOUT_KEY = 'ta_rail_layout';
-  const RAIL_SIDES = ['top', 'left', 'right', 'bottom'];
+  const RAIL_SIDES = ['left', 'right', 'bottom'];
   const RAIL_SATELLITES = ['taMemberPanel', 'taTicketPanel', 'taDupPanel'];
   const CARD_WIDTH = 345;
-  let railState = null;      // { anchor: {left, top}, zones: {side: [cardId]} } — survives rail rebuilds
+  const DOCK_GAP = 10;
+  let railState = null;      // { anchor: {left, top}, docks: {cardId: {side, y}} } — survives rail rebuilds
   let railDrag = null;       // active drag, see startAnchorDrag / startCardDrag
   let railObserver = null;
+  // Booking's height when last expanded. Docks are placed as if Booking were
+  // full size, so collapsing it moves nothing around it.
+  let railBookingFullHeight = 0;
 
   function defaultRailLayout() {
     return {
       anchor: { left: window.innerWidth - 18 - CARD_WIDTH, top: 80 },
-      zones: { top: [], left: RAIL_SATELLITES.slice(), right: [], bottom: [] },
+      docks: Object.fromEntries(RAIL_SATELLITES.map((id) => [id, { side: 'left', y: 0 }])),
     };
   }
 
-  // Every satellite exactly once, unknown ids dropped, and anything missing
-  // (a card added in a later version) docked left — a saved layout can never
-  // hide a panel.
-  function normaliseZones(zones) {
-    const out = { top: [], left: [], right: [], bottom: [] };
-    const seen = new Set();
-    RAIL_SIDES.forEach((side) => ((zones && zones[side]) || []).forEach((id) => {
-      if (RAIL_SATELLITES.includes(id) && !seen.has(id)) { seen.add(id); out[side].push(id); }
-    }));
-    RAIL_SATELLITES.forEach((id) => { if (!seen.has(id)) out.left.push(id); });
+  // Every satellite gets a valid dock, whatever was saved — a card added in a
+  // later version, or a layout saved in an older shape, can never hide a panel.
+  function normaliseDocks(docks) {
+    const out = {};
+    RAIL_SATELLITES.forEach((id) => {
+      const d = docks && docks[id];
+      out[id] = {
+        side: d && RAIL_SIDES.includes(d.side) ? d.side : 'left',
+        y: d && Number.isFinite(Number(d.y)) ? Math.round(Number(d.y)) : 0,
+      };
+    });
     return out;
   }
 
   function getPinnedLayout() {
     try {
       const v = JSON.parse(GM_getValue(RAIL_LAYOUT_KEY, 'null'));
-      return v && v.anchor ? { anchor: { left: +v.anchor.left, top: +v.anchor.top }, zones: normaliseZones(v.zones) } : null;
+      return v && v.anchor && v.docks
+        ? { anchor: { left: Number(v.anchor.left), top: Number(v.anchor.top) }, docks: normaliseDocks(v.docks) }
+        : null;
     } catch (e) { return null; }
   }
 
-  // Outside Booking the side is plain geometry; inside it, the nearest edge.
-  function dockSideFor(x, y, r) {
-    if (x < r.left) return 'left';
-    if (x > r.right) return 'right';
-    if (y < r.top) return 'top';
-    if (y > r.bottom) return 'bottom';
-    const d = { left: x - r.left, right: r.right - x, top: y - r.top, bottom: r.bottom - y };
-    return RAIL_SIDES.reduce((a, b) => (d[b] < d[a] ? b : a));
+  // bookingBox is Booking at full size: { left, right, bottom }. Under it (within
+  // its column) is the bottom stack; anywhere else, the nearer side.
+  function dockSideFor(x, y, bookingBox) {
+    if (x >= bookingBox.left && x <= bookingBox.right && y > bookingBox.bottom) return 'bottom';
+    return x < (bookingBox.left + bookingBox.right) / 2 ? 'left' : 'right';
   }
 
-  function insertIndexFor(y, rects) {
-    return rects.filter((r) => r.top + r.height / 2 < y).length;
+  // Tops for the cards on one side: in y order (ties keep panel order), each at
+  // its own y unless that would overlap the card above, in which case it sits
+  // DOCK_GAP below it.
+  function resolveStack(entries) {
+    const order = entries.map((e, i) => Object.assign({ i }, e)).sort((a, b) => a.y - b.y || a.i - b.i);
+    const tops = {};
+    let floor = -Infinity;
+    order.forEach((e) => {
+      const top = Math.max(e.y, floor);
+      tops[e.id] = top;
+      floor = top + e.h + DOCK_GAP;
+    });
+    return tops;
   }
 
   // Booking's header must stay grabbable whatever the window does; docked cards
@@ -646,32 +680,45 @@
     };
   }
 
-  function reanchorRail() {
+  // Positions everything from railState. Cheap and idempotent: run after any
+  // render, collapse, drag step, resize, or tab show. While a card is being
+  // dragged its placeholder takes its place in the stack, so the push-down is
+  // previewed live.
+  function layoutRail() {
     const rail = document.getElementById('taRail');
-    const booking = document.getElementById('taBookingPanel');
-    if (!rail || !booking || !railState) return;
+    if (!rail || !railState) return;
     railState.anchor = clampAnchor(railState.anchor);
-    rail.style.left = (railState.anchor.left - booking.offsetLeft) + 'px';
-    rail.style.top = (railState.anchor.top - booking.offsetTop) + 'px';
-  }
-
-  function zoneEl(side) { return document.getElementById('taZone-' + side); }
-
-  function syncZoneVisibility() {
+    rail.style.left = railState.anchor.left + 'px';
+    rail.style.top = railState.anchor.top + 'px';
+    const booking = document.getElementById('taBookingPanel');
+    if (booking && !booking.classList.contains('ta-collapsed')) railBookingFullHeight = booking.offsetHeight;
+    const dragging = railDrag && railDrag.kind === 'card' ? railDrag : null;
     RAIL_SIDES.forEach((side) => {
-      const z = zoneEl(side);
-      // A lifted card is out of the flow; it must not hold its old side open.
-      if (z) z.style.display = [...z.children].some((c) => c.style.position !== 'fixed') ? 'flex' : 'none';
+      const entries = [];
+      RAIL_SATELLITES.forEach((id) => {
+        const dock = railState.docks[id];
+        if (!dock || dock.side !== side) return;
+        const el = dragging && dragging.id === id ? dragging.placeholder : document.getElementById(id);
+        if (el) entries.push({ id, y: dock.y, h: el.offsetHeight, el });
+      });
+      if (side === 'bottom') {
+        // Straight down under Booking, in dock order, no gaps of their own.
+        let top = railBookingFullHeight + DOCK_GAP;
+        entries.map((e, i) => Object.assign({ i }, e)).sort((a, b) => a.y - b.y || a.i - b.i).forEach((e) => {
+          e.el.style.left = '0px';
+          e.el.style.top = top + 'px';
+          top += e.h + DOCK_GAP;
+        });
+        return;
+      }
+      const tops = resolveStack(entries);
+      entries.forEach((e) => {
+        // Left docks hug Booking's edge even when collapsed (narrower); right
+        // docks sit off Booking's full width.
+        e.el.style.left = (side === 'left' ? -(e.el.offsetWidth + DOCK_GAP) : CARD_WIDTH + DOCK_GAP) + 'px';
+        e.el.style.top = tops[e.id] + 'px';
+      });
     });
-  }
-
-  function readZonesFromDom() {
-    const zones = {};
-    RAIL_SIDES.forEach((side) => {
-      const z = zoneEl(side);
-      zones[side] = z ? [...z.children].map((c) => c.id).filter((id) => RAIL_SATELLITES.includes(id)) : [];
-    });
-    return zones;
   }
 
   function syncRailPinUi() {
@@ -692,7 +739,7 @@
     } else {
       GM_setValue(RAIL_LAYOUT_KEY, JSON.stringify({
         anchor: { left: Math.round(railState.anchor.left), top: Math.round(railState.anchor.top) },
-        zones: railState.zones,
+        docks: railState.docks,
       }));
     }
     syncRailPinUi();
@@ -714,56 +761,66 @@
   }
 
   function startCardDrag(cardId, e) {
+    const rail = document.getElementById('taRail');
     const card = document.getElementById(cardId);
-    const zone = card && card.parentElement;
-    if (!zone || !zone.dataset.taZone) return;
+    if (!rail || !card) return;
     const r = card.getBoundingClientRect();
+    // Full-size, so the push-down it previews is the push-down the drop causes.
     const placeholder = document.createElement('div');
     placeholder.id = 'taDockPlaceholder';
-    placeholder.style.cssText = `width:${CARD_WIDTH}px;height:${Math.max(40, Math.min(r.height || 40, 120))}px;flex-shrink:0;box-sizing:border-box;`
+    placeholder.style.cssText = `position:absolute;width:${CARD_WIDTH}px;height:${Math.max(40, r.height)}px;box-sizing:border-box;`
       + `border:2px dashed ${THEME.primary};border-radius:${THEME.radius};background:rgba(111,66,193,0.07);`;
-    zone.insertBefore(placeholder, card);
+    rail.appendChild(placeholder);
     railDrag = {
-      kind: 'card', card, placeholder,
-      from: { side: zone.dataset.taZone, next: card.nextElementSibling },
+      kind: 'card', id: cardId, card, placeholder,
+      from: Object.assign({}, railState.docks[cardId]),
       ox: e.clientX - r.left, oy: e.clientY - r.top,
     };
-    // Lifted out of the flow: it follows the cursor above everything and lets
-    // the pointer "see through" it to decide where it docks.
+    // Lifted: follows the cursor above everything and lets the pointer see
+    // through it.
     Object.assign(card.style, {
       position: 'fixed', left: r.left + 'px', top: r.top + 'px',
       zIndex: '999999', opacity: '0.85', pointerEvents: 'none',
     });
-    reanchorRail();
+    layoutRail();
   }
 
   function moveCardDrag(e) {
-    const { card, placeholder } = railDrag;
-    card.style.left = (e.clientX - railDrag.ox) + 'px';
-    card.style.top = (e.clientY - railDrag.oy) + 'px';
+    const { card, id } = railDrag;
+    const left = e.clientX - railDrag.ox;
+    const top = e.clientY - railDrag.oy;
+    card.style.left = left + 'px';
+    card.style.top = top + 'px';
     const booking = document.getElementById('taBookingPanel');
     if (!booking) return;
-    const side = dockSideFor(e.clientX, e.clientY, booking.getBoundingClientRect());
-    const zone = zoneEl(side);
-    const siblings = [...zone.children].filter((c) => c !== card && c !== placeholder);
-    const index = insertIndexFor(e.clientY, siblings.map((c) => c.getBoundingClientRect()));
-    zone.insertBefore(placeholder, siblings[index] || null);
-    syncZoneVisibility();
-    reanchorRail();
+    const b = booking.getBoundingClientRect();
+    const box = { left: b.left, right: b.left + CARD_WIDTH, bottom: b.top + railBookingFullHeight };
+    const side = dockSideFor(e.clientX, e.clientY, box);
+    if (side === 'bottom') {
+      // Order in the stack comes from where the cursor is against the cards
+      // already there; renumber so the stored order matches what is on screen.
+      const others = RAIL_SATELLITES
+        .filter((other) => other !== id && railState.docks[other].side === 'bottom')
+        .sort((p, q) => railState.docks[p].y - railState.docks[q].y);
+      const index = others.filter((other) => {
+        const r = document.getElementById(other).getBoundingClientRect();
+        return r.top + r.height / 2 < e.clientY;
+      }).length;
+      others.splice(index, 0, id);
+      others.forEach((other, i) => { railState.docks[other] = { side: 'bottom', y: i }; });
+    } else {
+      railState.docks[id] = { side, y: Math.round(top - b.top) };
+    }
+    layoutRail();
   }
 
   function endCardDrag(cancelled) {
-    const { card, placeholder, from } = railDrag;
+    const { card, placeholder, id, from } = railDrag;
     railDrag = null;
-    if (cancelled) {
-      const home = zoneEl(from.side);
-      home.insertBefore(placeholder, from.next && from.next.parentElement === home ? from.next : null);
-    }
-    placeholder.replaceWith(card);
-    ['position', 'left', 'top', 'zIndex', 'opacity', 'pointerEvents'].forEach((k) => { card.style[k] = ''; });
-    railState.zones = readZonesFromDom();
-    syncZoneVisibility();
-    reanchorRail();
+    if (cancelled) railState.docks[id] = from;
+    placeholder.remove();
+    Object.assign(card.style, { position: 'absolute', zIndex: '', opacity: '', pointerEvents: '' });
+    layoutRail();
   }
 
   function cancelRailDrag() {
@@ -780,7 +837,7 @@
       if (!document.getElementById('taRail')) { railDrag = null; return; }
       if (railDrag.kind === 'anchor') {
         railState.anchor = { left: e.clientX - railDrag.ox, top: e.clientY - railDrag.oy };
-        reanchorRail();
+        layoutRail();
       } else {
         moveCardDrag(e);
       }
@@ -792,8 +849,8 @@
     });
     document.addEventListener('keydown', (e) => { if (e.key === 'Escape') cancelRailDrag(); }, true);
     window.addEventListener('blur', cancelRailDrag);
-    window.addEventListener('resize', reanchorRail);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) reanchorRail(); });
+    window.addEventListener('resize', layoutRail);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) layoutRail(); });
   }
 
   // ===== PANELS =====
@@ -806,21 +863,33 @@
   function buildCard(id, titleText, color) {
     const card = document.createElement('div');
     card.id = id;
+    card.className = 'ta-card ta-fresh';
     card.style.cssText = `width:${CARD_WIDTH}px;box-sizing:border-box;background:#fff;border-radius:${THEME.radius};box-shadow:${THEME.shadow};display:flex;flex-direction:column;flex-shrink:0;max-height:calc(100vh - 40px);`;
 
     const header = document.createElement('div');
+    header.className = 'ta-card-header';
     header.style.cssText = `padding:9px 13px;border-bottom:1px solid ${THEME.border};display:flex;justify-content:space-between;align-items:center;flex-shrink:0;`;
+    const titleWrap = document.createElement('span');
+    titleWrap.style.cssText = 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-right:8px;';
     const title = document.createElement('span');
     title.id = id + 'Title';
     title.style.cssText = `font-weight:600;font-size:13px;color:${color};`;
     title.textContent = titleText;
+    // Shown only while collapsed — see setCardSummary.
+    const summary = document.createElement('span');
+    summary.id = id + 'Summary';
+    summary.className = 'ta-card-summary';
+    summary.style.cssText = `font-size:12px;font-weight:500;color:${THEME.text};`;
+    titleWrap.appendChild(title);
+    titleWrap.appendChild(summary);
     const controls = document.createElement('span');
     controls.id = id + 'Controls';
+    controls.style.cssText = 'flex-shrink:0;white-space:nowrap;';
     const collapse = document.createElement('button');
     collapse.textContent = '–';
     collapse.style.cssText = 'background:none;border:none;font-size:16px;color:#aaa;cursor:pointer;';
     controls.appendChild(collapse);
-    header.appendChild(title);
+    header.appendChild(titleWrap);
     header.appendChild(controls);
 
     const body = document.createElement('div');
@@ -831,12 +900,21 @@
       const hidden = body.style.display === 'none';
       body.style.display = hidden ? 'block' : 'none';
       collapse.textContent = hidden ? '–' : '+';
-      reanchorRail();
+      card.classList.toggle('ta-collapsed', !hidden);
+      layoutRail();
     };
 
     card.appendChild(header);
     card.appendChild(body);
     return { card, header, body, controls };
+  }
+
+  // The one line a collapsed card shows after its title.
+  function setCardSummary(cardId, text) {
+    const el = document.getElementById(cardId + 'Summary');
+    if (!el) return;
+    el.textContent = text ? ' · ' + text : '';
+    el.title = text || '';
   }
 
   function injectPanels() {
@@ -856,23 +934,10 @@
 
     const rail = document.createElement('div');
     rail.id = 'taRail';
-    rail.style.cssText = `position:fixed;left:0;top:0;z-index:999998;font-family:${THEME.font};display:grid;grid-template-columns:auto auto auto;grid-template-rows:auto auto auto;`;
-
-    // Zones pad only on the side facing Booking, and hide when empty, so an
-    // empty side takes no room and a grid gap never leaves a hole.
-    const zoneStyles = {
-      top:    'grid-row:1;grid-column:2;align-self:end;justify-content:flex-end;padding-bottom:10px;',
-      left:   'grid-row:2;grid-column:1;align-self:start;padding-right:10px;',
-      right:  'grid-row:2;grid-column:3;align-self:start;padding-left:10px;',
-      bottom: 'grid-row:3;grid-column:2;align-self:start;padding-top:10px;',
-    };
-    RAIL_SIDES.forEach((side) => {
-      const z = document.createElement('div');
-      z.id = 'taZone-' + side;
-      z.dataset.taZone = side;
-      z.style.cssText = `display:none;flex-direction:column;gap:10px;${zoneStyles[side]}`;
-      rail.appendChild(z);
-    });
+    // pointer-events:none on the rail: its box is Booking's full width, so with
+    // Booking collapsed the empty part would otherwise swallow clicks meant for
+    // Desk. The cards opt back in.
+    rail.style.cssText = `position:fixed;left:0;top:0;width:${CARD_WIDTH}px;z-index:999998;font-family:${THEME.font};pointer-events:none;`;
 
     const booking = buildCard('taBookingPanel', 'TA Booking', THEME.primary);
     const pin = document.createElement('button');
@@ -902,32 +967,31 @@
     dups.controls.insertBefore(refresh, dups.controls.firstChild);
     dups.body.id = 'taDuplicates';
 
-    booking.card.style.gridRow = '2';
-    booking.card.style.gridColumn = '2';
-    booking.card.style.alignSelf = 'start';
     rail.appendChild(booking.card);
 
     railState = getPinnedLayout() || railState || defaultRailLayout();
+    railState.docks = normaliseDocks(railState.docks);
     const cards = { taMemberPanel: member, taTicketPanel: ticket, taDupPanel: dups };
-    railState.zones = normaliseZones(railState.zones);
-    RAIL_SIDES.forEach((side) => railState.zones[side].forEach((id) => rail.querySelector('#taZone-' + side).appendChild(cards[id].card)));
+    Object.keys(cards).forEach((id) => {
+      cards[id].card.style.position = 'absolute';
+      rail.appendChild(cards[id].card);
+      wireRailHandle(cards[id].header, id);
+    });
     wireRailHandle(booking.header, 'taBookingPanel');
-    Object.keys(cards).forEach((id) => wireRailHandle(cards[id].header, id));
 
     document.body.appendChild(rail);
-    syncZoneVisibility();
-    reanchorRail();
+    layoutRail();   // also forces a style pass, so the cards are rendered solid first
     syncRailPinUi();
-    // Anything that changes a card's size (content loading, a collapse, the top
-    // stack growing) moves Booking inside the grid; re-anchoring puts it back.
-    // The overlay's own renders re-anchor synchronously; the observer is for
-    // size changes nothing of ours announces. It alone is not enough: it only
-    // delivers on rendering frames, and a background tab gets none, so a ticket
-    // loaded behind another tab would show Booking drifted.
+    // Dropping `ta-fresh` after that first pass starts the 5-second fade clock.
+    setTimeout(() => rail.querySelectorAll('.ta-fresh').forEach((c) => c.classList.remove('ta-fresh')), 50);
+    // A docked card changing height can push the ones below it. The overlay's
+    // own renders call layoutRail synchronously; the observer covers size
+    // changes nothing of ours announces. It alone is not enough: it only
+    // delivers on rendering frames, and a background tab gets none.
     if (railObserver) railObserver.disconnect();
     if (typeof ResizeObserver === 'function') {
-      railObserver = new ResizeObserver(() => reanchorRail());
-      railObserver.observe(rail);
+      railObserver = new ResizeObserver(() => layoutRail());
+      [booking, member, ticket, dups].forEach((c) => railObserver.observe(c.card));
     }
     // A rail rebuilt mid-ticket (the self-heal path) gets its member and ticket
     // cards filled immediately; without this they would stay blank until the
@@ -950,9 +1014,10 @@
   function renderPanelMessage(html) {
     const body = panelBody();
     if (body) body.innerHTML = html;
+    setCardSummary('taBookingPanel', '');
     renderMemberPanel();
     renderTicketPanel();
-    reanchorRail();
+    layoutRail();
   }
 
   // The booking card is either working or offering buttons — it does not narrate
@@ -965,7 +1030,9 @@
     const body = memberBody();
     if (!body) return;
     body.innerHTML = '';
-    appendMemberSection(body, getDisplayUser());
+    const user = getDisplayUser();
+    setCardSummary('taMemberPanel', user && (user.fullName || user.name));
+    appendMemberSection(body, user);
   }
 
   // Actions on the Desk ticket itself, as opposed to the booking or the member.
@@ -988,6 +1055,12 @@
       </div>
       <div id="taRenamePreview" style="font-size:10px;color:${THEME.muted};margin-top:4px;word-break:break-word;"></div>`;
     document.getElementById('taIssueReason').value = keep;
+
+    // The ticket number is always in the title; the subject joins it collapsed.
+    const meta = ticketMetaCache[currentTicketId] || {};
+    const titleEl = document.getElementById('taTicketPanelTitle');
+    if (titleEl) titleEl.textContent = meta.ticketNumber ? `Ticket #${meta.ticketNumber}` : 'Ticket';
+    setCardSummary('taTicketPanel', meta.subject);
 
     const bd = ticketBookingCache[currentTicketId];
     wireRenameSubject((bd && bd.booking) || {}, currentTicketId);
@@ -1135,6 +1208,8 @@
     const body = panelBody();
     if (!body) return;
     const bd = ticketBookingCache[currentTicketId];
+    setCardSummary('taBookingPanel', bd && bd.booking
+      ? [bd.booking.internalBookingId, bd.booking.productType].filter(Boolean).join(' · ') : '');
 
     if (bd && bd.booking) {
       const { booking, details } = bd;
@@ -1225,7 +1300,7 @@
 
     renderMemberPanel();
     renderTicketPanel();
-    reanchorRail();
+    layoutRail();
   }
 
   // Rebuilds the subject as "bookingId / supplierId / reason" — the Freshdesk
@@ -1263,6 +1338,7 @@
           // type Freshdesk stamped on rename.
           await zdPatch(`/tickets/${ticketId}`, { subject, classification: 'Reservations' });
           if (ticketMetaCache[ticketId]) ticketMetaCache[ticketId].subject = subject;
+          if (isCurrentTicket(ticketId)) setCardSummary('taTicketPanel', subject);
           showToast('Subject renamed — reload the ticket to see it in Desk.', 'success');
         } catch (err) {
           showToast('Rename failed: ' + err.message, 'error');
@@ -1896,6 +1972,7 @@
     }).join('');
 
     const hiddenCount = all.length - rows.length;
+    setCardSummary('taDupPanel', rows.length ? String(rows.length) : '');
     const searched = (collectDuplicateTerms() || []).map((t) => t.label).join(', ');
 
     host.innerHTML = `
@@ -1950,7 +2027,7 @@
     };
     go.onclick = run;
     q.onkeydown = (e) => { if (e.key === 'Enter') run(); };
-    reanchorRail();
+    layoutRail();
   }
 
   // ===== WRITE BACK TO ZOHO =====
@@ -2899,6 +2976,7 @@
       if (!isCurrentTicket(ticketId)) return;
       currentTicketMeta = meta;
       currentChatThreadId = ctx.chatThreadId;
+      renderTicketPanel();   // the header shows the ticket number
     } catch (err) {
       console.error('[ta] ticket read failed:', err);
       if (!isCurrentTicket(ticketId)) return;

@@ -106,6 +106,10 @@ away.
   offsets vs reorder in a column" in one answer.
 - **Test layout in a real browser, not only jsdom.** jsdom has no layout; the
   anchor drift only showed up in Chrome, and so did its cause.
+- **Pin down every axis of a movement model separately.** "Snap to sides" was
+  chosen, but it left open whether a docked panel is fixed along the edge or
+  free along it; I assumed fixed (stacked from the top) and it had to be redone
+  as free-sliding. Ask per axis: which sides, and how much freedom along each.
 - **Know what a background tab does not run.** ResizeObserver and
   requestAnimationFrame deliver nothing in a hidden tab. Anything that must hold
   while a page loads out of sight has to be driven synchronously by the code

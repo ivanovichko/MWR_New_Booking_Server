@@ -241,24 +241,37 @@ TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
 `@updateURL` / `@downloadURL`.
 
 **Injected UI:**
-- **Rail** — four independent collapsible cards: **TA Booking** is the anchor,
-  and **TA Member**, **Ticket**, **Other tickets** dock to its top, left, right
-  or bottom, stacking with whatever is already on that side. `#taRail` is a
-  fixed 3x3 CSS grid (zones `taZone-top/left/right/bottom` around Booking; an
-  empty zone is `display:none`). Dragging Booking's header moves everything;
-  dragging a docked card's header lifts it, a dashed placeholder shows where it
-  will dock (side from the cursor vs Booking's rect — `dockSideFor`; slot from
-  the cursor vs that side's cards — `insertIndexFor`), `Esc` cancels.
-  `railState = { anchor, zones }`, where `anchor` is Booking's own top-left:
-  `reanchorRail` re-positions the grid so Booking stays put while docked cards
-  change size. It runs synchronously after the overlay's renders and collapses,
-  on resize and tab show, and from a ResizeObserver — never rely on the observer
-  alone, it gets no frames in a background tab. 📌 in Booking's header pins the
-  whole layout to GM storage (`ta_rail_layout`), restores it on every page, and
-  locks all drags; unpinned changes last the page session. Default: Booking top
-  right, the other three docked left. Saved zones pass through `normaliseZones`,
-  so a card added later can never be hidden by an old saved layout. Drag
-  listeners are installed once per page (`installRailDrag`).
+- **Rail** — four independent collapsible cards. **TA Booking** is the anchor;
+  **TA Member**, **Ticket**, **Other tickets** dock to its **left or right**
+  edge (sliding freely up and down it) or to its **bottom** (stacked straight
+  down under it, lined up with it). A side dock is `{ side, y }`, `y` measured
+  from Booking's top (negative allowed); a bottom dock's `y` is only its order in
+  the stack. Cards on one side never overlap: `resolveStack` puts each at its
+  own `y` unless that overlaps the card above, then 10px under it, and it drifts
+  back toward its own `y` when the upper one shrinks or collapses. Docks are
+  placed as if Booking were full size (`railBookingFullHeight`, `CARD_WIDTH`),
+  so collapsing Booking moves nothing; left docks hug Booking's edge by their
+  own width. `#taRail` is exactly Booking's box with docked cards absolutely
+  positioned off it, and has `pointer-events:none` so its empty area beside a
+  collapsed Booking does not swallow Desk clicks (cards opt back in). Dragging
+  Booking's header moves everything; dragging a docked card lifts it and a
+  full-size dashed placeholder previews where it lands (`dockSideFor`: under
+  Booking's column → bottom, else the nearer side); `Esc` cancels. `layoutRail`
+  runs synchronously after the overlay's renders and collapses, on resize and
+  tab show, and from a ResizeObserver on each card (never the observer alone — a
+  background tab gets no frames). 📌 pins the whole layout to GM storage
+  (`ta_rail_layout`), restores it on every page, and locks all drags; unpinned
+  changes last the page session. Default: Booking top right, the other three
+  docked left and stacked. `normaliseDocks` repairs any saved layout.
+- **Card look** — cards are solid while in use and fade to 70% opacity once the
+  pointer has been off a card for 5 seconds; moving back onto a faded card turns
+  it solid after 0.3s. Both are CSS transition *delays* in `ensureStyles` (the
+  resting rule's 5s, the `:hover` rule's 0.3s), so there are no timers. Focus
+  inside a card keeps it solid. Cards are created with `ta-fresh` (solid) and it
+  is dropped 50ms after the rail is built, which starts the 5-second clock. Collapsing a card (`ta-collapsed`) shrinks it to its
+  header and reveals its summary (`setCardSummary`): Booking → booking number ·
+  type, Member → name, Ticket → subject, Other tickets → match count when there
+  are matches. The Ticket title always carries the ticket number.
 - **TA Booking** — booking table (Status from list column 12, worded
   Confirmed (plain) / Pending (yellow) / Cancelled (red bold); Days until reads
   `N days`, `Today` (red bold) or `Passed (N days)` (yellow); Hotel phone as TA
