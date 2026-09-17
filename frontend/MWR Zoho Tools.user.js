@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWR Zoho Tools
 // @namespace    https://traveladvantage.com
-// @version      0.22.0
+// @version      0.27.0
 // @description  TA booking tools for Zoho Desk — booking panel, duplicates, notes, supplier email, chat translation
 // @match        https://desk.zoho.com/agent/*
 // @grant        GM_xmlhttpRequest
@@ -77,6 +77,17 @@
   const ticketBookingCache = {};
   const reservationsCache  = {};
   const aiReconfCache      = {};  // bookingId -> normalised AI reconfirmation entries
+  const ticketMetaCache    = {};  // ticketId -> meta, so a pinned flow reads ITS ticket's meta
+
+  // ===== TICKET PINNING =====
+  // Desk is an SPA and TA/Render calls take seconds (a cold Render ~30s), so the
+  // agent is routinely on another ticket by the time a request returns. A flow
+  // that re-read currentTicketId after an await wrote the old ticket's data onto
+  // the new one: a booking permanently linked to the wrong ticket, a ticket's
+  // contact repointed at another ticket's member.
+  // The rule: capture the ticket id when a flow starts, send every write to that
+  // id, and touch panel state or the screen only while it is still current.
+  const isCurrentTicket = (ticketId) => !!ticketId && ticketId === currentTicketId;
   let panelUserOverride = null;   // member picked via Find member
   let currentTicketId   = null;
   let currentBookingId  = null;
@@ -532,12 +543,13 @@
       : null;
 
     let description = htmlToText(ticket.description);
+    let chatThreadId = null;
 
     try {
       const threads = await zdGet(`/tickets/${ticketId}/threads?limit=10`);
       const list = (threads && threads.data) || [];
       const chat = list.find((t) => t.channel === 'ONLINE_CHAT');
-      currentChatThreadId = chat ? chat.id : null;
+      chatThreadId = chat ? chat.id : null;
       if (list.length) {
         const inbound = list.filter((t) => t.direction === 'in');
         const pick = (inbound.length ? inbound : list)[(inbound.length ? inbound : list).length - 1];
@@ -554,16 +566,239 @@
     if (description.length > 4000) description = description.slice(0, 4000);
 
     return {
-      subject: ticket.subject || '', description, ticket, email, contactName,
+      subject: ticket.subject || '', description, ticket, email, contactName, chatThreadId,
       contactFirstName: contact ? (contact.firstName || null) : null,
       contactLastName: contact ? (contact.lastName || null) : null,
       contactEmailRaw: contact ? (contact.email || null) : (ticket.email || null),
     };
   }
 
+  // ===== RAIL LAYOUT =====
+  // TA Booking is the anchor; the other cards dock to its top, left, right or
+  // bottom, stacking with whatever is already docked on that side. Dragging
+  // Booking's header moves the whole constellation. Dragging a docked card's
+  // header lifts it and a dashed placeholder shows where it will dock — the
+  // side is decided by where the cursor is relative to Booking, the slot by the
+  // cursor against the cards already on that side.
+  //
+  // #taRail is a fixed 3x3 grid (top / left·BOOKING·right / bottom). `anchor`
+  // is Booking's own top-left on screen, and the grid is re-positioned around
+  // it whenever anything changes size, so Booking stays put while a docked card
+  // loads, collapses, or the top stack grows upward.
+  //
+  // 📌 pins the whole layout: saved in GM storage, restored on every page and
+  // ticket, and every drag is locked. Unpinned, changes last the page session.
+  const RAIL_LAYOUT_KEY = 'ta_rail_layout';
+  const RAIL_SIDES = ['top', 'left', 'right', 'bottom'];
+  const RAIL_SATELLITES = ['taMemberPanel', 'taTicketPanel', 'taDupPanel'];
+  const CARD_WIDTH = 345;
+  let railState = null;      // { anchor: {left, top}, zones: {side: [cardId]} } — survives rail rebuilds
+  let railDrag = null;       // active drag, see startAnchorDrag / startCardDrag
+  let railObserver = null;
+
+  function defaultRailLayout() {
+    return {
+      anchor: { left: window.innerWidth - 18 - CARD_WIDTH, top: 80 },
+      zones: { top: [], left: RAIL_SATELLITES.slice(), right: [], bottom: [] },
+    };
+  }
+
+  // Every satellite exactly once, unknown ids dropped, and anything missing
+  // (a card added in a later version) docked left — a saved layout can never
+  // hide a panel.
+  function normaliseZones(zones) {
+    const out = { top: [], left: [], right: [], bottom: [] };
+    const seen = new Set();
+    RAIL_SIDES.forEach((side) => ((zones && zones[side]) || []).forEach((id) => {
+      if (RAIL_SATELLITES.includes(id) && !seen.has(id)) { seen.add(id); out[side].push(id); }
+    }));
+    RAIL_SATELLITES.forEach((id) => { if (!seen.has(id)) out.left.push(id); });
+    return out;
+  }
+
+  function getPinnedLayout() {
+    try {
+      const v = JSON.parse(GM_getValue(RAIL_LAYOUT_KEY, 'null'));
+      return v && v.anchor ? { anchor: { left: +v.anchor.left, top: +v.anchor.top }, zones: normaliseZones(v.zones) } : null;
+    } catch (e) { return null; }
+  }
+
+  // Outside Booking the side is plain geometry; inside it, the nearest edge.
+  function dockSideFor(x, y, r) {
+    if (x < r.left) return 'left';
+    if (x > r.right) return 'right';
+    if (y < r.top) return 'top';
+    if (y > r.bottom) return 'bottom';
+    const d = { left: x - r.left, right: r.right - x, top: y - r.top, bottom: r.bottom - y };
+    return RAIL_SIDES.reduce((a, b) => (d[b] < d[a] ? b : a));
+  }
+
+  function insertIndexFor(y, rects) {
+    return rects.filter((r) => r.top + r.height / 2 < y).length;
+  }
+
+  // Booking's header must stay grabbable whatever the window does; docked cards
+  // may hang off-screen if that is where the agent put them.
+  function clampAnchor(a) {
+    return {
+      left: Math.max(60 - CARD_WIDTH, Math.min(window.innerWidth - 60, a.left)),
+      top: Math.max(0, Math.min(window.innerHeight - 40, a.top)),
+    };
+  }
+
+  function reanchorRail() {
+    const rail = document.getElementById('taRail');
+    const booking = document.getElementById('taBookingPanel');
+    if (!rail || !booking || !railState) return;
+    railState.anchor = clampAnchor(railState.anchor);
+    rail.style.left = (railState.anchor.left - booking.offsetLeft) + 'px';
+    rail.style.top = (railState.anchor.top - booking.offsetTop) + 'px';
+  }
+
+  function zoneEl(side) { return document.getElementById('taZone-' + side); }
+
+  function syncZoneVisibility() {
+    RAIL_SIDES.forEach((side) => {
+      const z = zoneEl(side);
+      // A lifted card is out of the flow; it must not hold its old side open.
+      if (z) z.style.display = [...z.children].some((c) => c.style.position !== 'fixed') ? 'flex' : 'none';
+    });
+  }
+
+  function readZonesFromDom() {
+    const zones = {};
+    RAIL_SIDES.forEach((side) => {
+      const z = zoneEl(side);
+      zones[side] = z ? [...z.children].map((c) => c.id).filter((id) => RAIL_SATELLITES.includes(id)) : [];
+    });
+    return zones;
+  }
+
+  function syncRailPinUi() {
+    const pinned = !!getPinnedLayout();
+    const btn = document.getElementById('taRailPin');
+    if (btn) {
+      btn.title = pinned ? 'Unpin the layout — panels can be moved again' : 'Pin the layout where it is';
+      btn.style.opacity = pinned ? '1' : '0.35';
+      btn.style.filter = pinned ? 'none' : 'grayscale(1)';
+    }
+    document.querySelectorAll('[data-ta-rail-handle]').forEach((h) => { h.style.cursor = pinned ? 'default' : 'move'; });
+  }
+
+  function toggleRailPin() {
+    if (!railState) return;
+    if (getPinnedLayout()) {
+      GM_setValue(RAIL_LAYOUT_KEY, 'null');   // unpinning leaves everything where it is
+    } else {
+      GM_setValue(RAIL_LAYOUT_KEY, JSON.stringify({
+        anchor: { left: Math.round(railState.anchor.left), top: Math.round(railState.anchor.top) },
+        zones: railState.zones,
+      }));
+    }
+    syncRailPinUi();
+  }
+
+  function wireRailHandle(header, cardId) {
+    header.setAttribute('data-ta-rail-handle', '');
+    header.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || railDrag || getPinnedLayout()) return;
+      if (e.target.closest('button, a, input, select, textarea')) return;
+      e.preventDefault();
+      if (cardId === 'taBookingPanel') startAnchorDrag(e);
+      else startCardDrag(cardId, e);
+    });
+  }
+
+  function startAnchorDrag(e) {
+    railDrag = { kind: 'anchor', ox: e.clientX - railState.anchor.left, oy: e.clientY - railState.anchor.top };
+  }
+
+  function startCardDrag(cardId, e) {
+    const card = document.getElementById(cardId);
+    const zone = card && card.parentElement;
+    if (!zone || !zone.dataset.taZone) return;
+    const r = card.getBoundingClientRect();
+    const placeholder = document.createElement('div');
+    placeholder.id = 'taDockPlaceholder';
+    placeholder.style.cssText = `width:${CARD_WIDTH}px;height:${Math.max(40, Math.min(r.height || 40, 120))}px;flex-shrink:0;box-sizing:border-box;`
+      + `border:2px dashed ${THEME.primary};border-radius:${THEME.radius};background:rgba(111,66,193,0.07);`;
+    zone.insertBefore(placeholder, card);
+    railDrag = {
+      kind: 'card', card, placeholder,
+      from: { side: zone.dataset.taZone, next: card.nextElementSibling },
+      ox: e.clientX - r.left, oy: e.clientY - r.top,
+    };
+    // Lifted out of the flow: it follows the cursor above everything and lets
+    // the pointer "see through" it to decide where it docks.
+    Object.assign(card.style, {
+      position: 'fixed', left: r.left + 'px', top: r.top + 'px',
+      zIndex: '999999', opacity: '0.85', pointerEvents: 'none',
+    });
+    reanchorRail();
+  }
+
+  function moveCardDrag(e) {
+    const { card, placeholder } = railDrag;
+    card.style.left = (e.clientX - railDrag.ox) + 'px';
+    card.style.top = (e.clientY - railDrag.oy) + 'px';
+    const booking = document.getElementById('taBookingPanel');
+    if (!booking) return;
+    const side = dockSideFor(e.clientX, e.clientY, booking.getBoundingClientRect());
+    const zone = zoneEl(side);
+    const siblings = [...zone.children].filter((c) => c !== card && c !== placeholder);
+    const index = insertIndexFor(e.clientY, siblings.map((c) => c.getBoundingClientRect()));
+    zone.insertBefore(placeholder, siblings[index] || null);
+    syncZoneVisibility();
+    reanchorRail();
+  }
+
+  function endCardDrag(cancelled) {
+    const { card, placeholder, from } = railDrag;
+    railDrag = null;
+    if (cancelled) {
+      const home = zoneEl(from.side);
+      home.insertBefore(placeholder, from.next && from.next.parentElement === home ? from.next : null);
+    }
+    placeholder.replaceWith(card);
+    ['position', 'left', 'top', 'zIndex', 'opacity', 'pointerEvents'].forEach((k) => { card.style[k] = ''; });
+    railState.zones = readZonesFromDom();
+    syncZoneVisibility();
+    reanchorRail();
+  }
+
+  function cancelRailDrag() {
+    if (!railDrag) return;
+    if (railDrag.kind === 'card') endCardDrag(true);
+    else railDrag = null;
+  }
+
+  // Registered once for the page, not per rail build — per-call document
+  // listeners (as the modal helper does) pile up every time the rail rebuilds.
+  function installRailDrag() {
+    document.addEventListener('mousemove', (e) => {
+      if (!railDrag) return;
+      if (!document.getElementById('taRail')) { railDrag = null; return; }
+      if (railDrag.kind === 'anchor') {
+        railState.anchor = { left: e.clientX - railDrag.ox, top: e.clientY - railDrag.oy };
+        reanchorRail();
+      } else {
+        moveCardDrag(e);
+      }
+    });
+    document.addEventListener('mouseup', () => {
+      if (!railDrag) return;
+      if (railDrag.kind === 'card') endCardDrag(false);
+      else railDrag = null;
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') cancelRailDrag(); }, true);
+    window.addEventListener('blur', cancelRailDrag);
+    window.addEventListener('resize', reanchorRail);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reanchorRail(); });
+  }
+
   // ===== PANELS =====
-  // Three independent collapsible cards in one rail: TA Booking, TA Member,
-  // Duplicates. Member and Duplicates deliberately do NOT live inside the
+  // Four independent collapsible cards in one rail: TA Booking, TA Member,
+  // Ticket, Other tickets. Member and Other tickets deliberately do NOT live inside the
   // booking card — both have to work on tickets where no booking reference was
   // ever found, which is exactly when an agent most needs them. Giving each its
   // own card also means a booking lookup in flight no longer blanks the member
@@ -571,7 +806,7 @@
   function buildCard(id, titleText, color) {
     const card = document.createElement('div');
     card.id = id;
-    card.style.cssText = `background:#fff;border-radius:${THEME.radius};box-shadow:${THEME.shadow};display:flex;flex-direction:column;flex-shrink:0;max-height:100%;`;
+    card.style.cssText = `width:${CARD_WIDTH}px;box-sizing:border-box;background:#fff;border-radius:${THEME.radius};box-shadow:${THEME.shadow};display:flex;flex-direction:column;flex-shrink:0;max-height:calc(100vh - 40px);`;
 
     const header = document.createElement('div');
     header.style.cssText = `padding:9px 13px;border-bottom:1px solid ${THEME.border};display:flex;justify-content:space-between;align-items:center;flex-shrink:0;`;
@@ -596,6 +831,7 @@
       const hidden = body.style.display === 'none';
       body.style.display = hidden ? 'block' : 'none';
       collapse.textContent = hidden ? '–' : '+';
+      reanchorRail();
     };
 
     card.appendChild(header);
@@ -613,24 +849,49 @@
     const intact = existing
       && document.getElementById('taBookingPanel')
       && document.getElementById('taMemberPanel')
+      && document.getElementById('taTicketPanel')
       && document.getElementById('taDupPanel');
     if (intact) return;
     if (existing) existing.remove();
 
     const rail = document.createElement('div');
     rail.id = 'taRail';
-    rail.style.cssText = `position:fixed;top:80px;right:18px;width:345px;max-height:calc(100vh - 100px);z-index:999998;font-family:${THEME.font};display:flex;flex-direction:column;gap:10px;overflow-y:auto;`;
+    rail.style.cssText = `position:fixed;left:0;top:0;z-index:999998;font-family:${THEME.font};display:grid;grid-template-columns:auto auto auto;grid-template-rows:auto auto auto;`;
+
+    // Zones pad only on the side facing Booking, and hide when empty, so an
+    // empty side takes no room and a grid gap never leaves a hole.
+    const zoneStyles = {
+      top:    'grid-row:1;grid-column:2;align-self:end;justify-content:flex-end;padding-bottom:10px;',
+      left:   'grid-row:2;grid-column:1;align-self:start;padding-right:10px;',
+      right:  'grid-row:2;grid-column:3;align-self:start;padding-left:10px;',
+      bottom: 'grid-row:3;grid-column:2;align-self:start;padding-top:10px;',
+    };
+    RAIL_SIDES.forEach((side) => {
+      const z = document.createElement('div');
+      z.id = 'taZone-' + side;
+      z.dataset.taZone = side;
+      z.style.cssText = `display:none;flex-direction:column;gap:10px;${zoneStyles[side]}`;
+      rail.appendChild(z);
+    });
 
     const booking = buildCard('taBookingPanel', 'TA Booking', THEME.primary);
+    const pin = document.createElement('button');
+    pin.id = 'taRailPin';
+    pin.textContent = '📌';
+    pin.style.cssText = 'background:none;border:none;font-size:13px;cursor:pointer;margin-right:4px;';
+    pin.onclick = toggleRailPin;
+    booking.controls.insertBefore(pin, booking.controls.firstChild);
+
     const gear = document.createElement('button');
     gear.textContent = '⚙';
     gear.title = 'Set backend key';
     gear.style.cssText = 'background:none;border:none;font-size:14px;color:#bbb;cursor:pointer;margin-right:4px;';
     gear.onclick = () => promptForSecret(true);
-    booking.controls.insertBefore(gear, booking.controls.firstChild);
+    booking.controls.insertBefore(gear, pin.nextSibling);
     booking.body.innerHTML = `<div style="color:${THEME.subtle};font-size:13px;">Loading…</div>`;
 
     const member = buildCard('taMemberPanel', 'TA Member', '#007bff');
+    const ticket = buildCard('taTicketPanel', 'Ticket', THEME.info);
 
     const dups = buildCard('taDupPanel', 'Other tickets', '#b8860b');
     const refresh = document.createElement('button');
@@ -641,14 +902,38 @@
     dups.controls.insertBefore(refresh, dups.controls.firstChild);
     dups.body.id = 'taDuplicates';
 
+    booking.card.style.gridRow = '2';
+    booking.card.style.gridColumn = '2';
+    booking.card.style.alignSelf = 'start';
     rail.appendChild(booking.card);
-    rail.appendChild(member.card);
-    rail.appendChild(dups.card);
+
+    railState = getPinnedLayout() || railState || defaultRailLayout();
+    const cards = { taMemberPanel: member, taTicketPanel: ticket, taDupPanel: dups };
+    railState.zones = normaliseZones(railState.zones);
+    RAIL_SIDES.forEach((side) => railState.zones[side].forEach((id) => rail.querySelector('#taZone-' + side).appendChild(cards[id].card)));
+    wireRailHandle(booking.header, 'taBookingPanel');
+    Object.keys(cards).forEach((id) => wireRailHandle(cards[id].header, id));
+
     document.body.appendChild(rail);
-    makeDraggable(rail, booking.header);
-    // A rail rebuilt mid-ticket (the self-heal path) gets its member card filled
-    // immediately; without this it would stay blank until the next render.
+    syncZoneVisibility();
+    reanchorRail();
+    syncRailPinUi();
+    // Anything that changes a card's size (content loading, a collapse, the top
+    // stack growing) moves Booking inside the grid; re-anchoring puts it back.
+    // The overlay's own renders re-anchor synchronously; the observer is for
+    // size changes nothing of ours announces. It alone is not enough: it only
+    // delivers on rendering frames, and a background tab gets none, so a ticket
+    // loaded behind another tab would show Booking drifted.
+    if (railObserver) railObserver.disconnect();
+    if (typeof ResizeObserver === 'function') {
+      railObserver = new ResizeObserver(() => reanchorRail());
+      railObserver.observe(rail);
+    }
+    // A rail rebuilt mid-ticket (the self-heal path) gets its member and ticket
+    // cards filled immediately; without this they would stay blank until the
+    // next render.
     renderMemberPanel();
+    renderTicketPanel();
   }
 
   function panelBody() {
@@ -666,6 +951,8 @@
     const body = panelBody();
     if (body) body.innerHTML = html;
     renderMemberPanel();
+    renderTicketPanel();
+    reanchorRail();
   }
 
   // The booking card is either working or offering buttons — it does not narrate
@@ -679,6 +966,31 @@
     if (!body) return;
     body.innerHTML = '';
     appendMemberSection(body, getDisplayUser());
+  }
+
+  // Actions on the Desk ticket itself, as opposed to the booking or the member.
+  // Redrawn alongside the booking card because the rename is built from the
+  // booking's references; a reason already typed survives the redraw (a member
+  // pick re-renders everything) but not a move to another ticket.
+  let ticketPanelFor = null;
+  function renderTicketPanel() {
+    const body = document.getElementById('taTicketPanelBody');
+    if (!body) return;
+    const prev = document.getElementById('taIssueReason');
+    const keep = prev && ticketPanelFor === currentTicketId ? prev.value : '';
+    ticketPanelFor = currentTicketId;
+
+    body.innerHTML = `
+      <div style="font-size:11px;color:${THEME.muted};margin-bottom:5px;">Rename subject</div>
+      <div style="display:flex;gap:5px;">
+        <input id="taIssueReason" type="text" placeholder="Subject…" style="flex:1;min-width:0;padding:6px 8px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;color:${THEME.text};" />
+        <button id="taRenameBtn" style="flex:0 0 auto;padding:6px 9px;border:1px solid ${THEME.primary};border-radius:4px;background:#fff;color:${THEME.primary};font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">✏️ Rename</button>
+      </div>
+      <div id="taRenamePreview" style="font-size:10px;color:${THEME.muted};margin-top:4px;word-break:break-word;"></div>`;
+    document.getElementById('taIssueReason').value = keep;
+
+    const bd = ticketBookingCache[currentTicketId];
+    wireRenameSubject((bd && bd.booking) || {}, currentTicketId);
   }
 
   // TA's AI-reconfirmation status chip. Kept byte-identical to the
@@ -706,6 +1018,25 @@
          : s.includes('fail')    ? THEME.danger : '#007bff';
   }
 
+  const PENDING_YELLOW = '#c99a00';   // legible on white; pure #ffc107 is not
+
+  // TA's list says Confirm / Pending / Cancel(led). Only the states an agent must
+  // act on are coloured: a confirmed booking is the normal case and stays plain.
+  function renderBookingStatus(raw) {
+    const s = String(raw || '').toLowerCase();
+    if (s.includes('cancel')) return `<span style="color:${THEME.danger};font-weight:700;">Cancelled</span>`;
+    if (s.includes('pend'))   return `<span style="color:${PENDING_YELLOW};">Pending</span>`;
+    if (s.includes('confirm')) return 'Confirmed';
+    return escapeHtml(raw);
+  }
+
+  function renderDaysUntil(days) {
+    const plural = (n) => `${n} day${n === 1 ? '' : 's'}`;
+    if (days === 0) return `<span style="color:${THEME.danger};font-weight:700;">Today</span>`;
+    if (days < 0)   return `<span style="color:${PENDING_YELLOW};">Passed (${plural(-days)})</span>`;
+    return plural(days);
+  }
+
   function smallTag(text, bg, fg, title) {
     return `<span title="${escapeHtml(title || '')}" style="display:inline-block;padding:1px 7px;border-radius:8px;background:${bg};color:${fg};font-size:11px;font-weight:600;">${escapeHtml(text)}</span>`;
   }
@@ -719,7 +1050,7 @@
     const refundable = String(booking.refundable || '').trim().toLowerCase();
     if (refundable === 'no') return smallTag('Non-refundable', '#f8d7da', '#721c24', policy);
     if (details && details.cancellationDeadline) {
-      return `<span title="${escapeHtml(policy)}" style="border-bottom:1px dotted ${THEME.subtle};cursor:help;">${escapeHtml(details.cancellationDeadline)}</span>`;
+      return `<span title="${escapeHtml(policy)}">${escapeHtml(details.cancellationDeadline)}</span>`;
     }
     if (refundable === 'yes') return smallTag('Refundable', '#e9ecef', '#495057', policy);
     return null;
@@ -823,18 +1154,18 @@
         ['Supplier ID', txt(booking.supplierId)],
         ['Type', txt(booking.productType)],
         hasValue(booking.bookingStatus)
-          ? ['Status', `<span style="color:${statusColor(booking.bookingStatus)};font-weight:600;">${escapeHtml(booking.bookingStatus)}</span>`] : null,
+          ? ['Status', renderBookingStatus(booking.bookingStatus)] : null,
         ['Supplier', txt(cleanSupplierName(booking.supplierName))],
         isHotel  ? ['Hotel',   txt(details && details.hotelName)] : null,
         isHotel && details && details.hotelPhone ? ['Hotel phone', escapeHtml(details.hotelPhone)] : null,
+        booking.mwrRoomType ? ['Room Type', escapeHtml(booking.mwrRoomType)] : null,
+        details && details.bedTypes ? ['Bed Types', escapeHtml(details.bedTypes)] : null,
         isFlight ? ['Airline', txt(details && details.departAirline)] : null,
         ['Guest', txt(booking.guestName)],
         ['Check-In', txt(booking.checkIn)],
         ['Check-Out', txt(booking.checkOut)],
-        daysUntil !== null ? ['Days until', `${daysUntil} days`] : null,
-        cxl ? ['CXL', cxl] : null,
-        booking.mwrRoomType ? ['Room Type', escapeHtml(booking.mwrRoomType)] : null,
-        details && details.bedTypes ? ['Bed Types', escapeHtml(details.bedTypes)] : null,
+        daysUntil !== null ? ['Days until', renderDaysUntil(daysUntil)] : null,
+        cxl ? ['Canc. Policy', cxl] : null,
         details && details.arrivalTime ? ['Arrival time', escapeHtml(details.arrivalTime)] : null,
         details && details.requests ? ['Requests', `<span style="color:#5d4037;">${escapeHtml(details.requests)}</span>`] : null,
         booking.aiReconfirmation
@@ -869,13 +1200,6 @@
           <input id="taChangeInput" type="text" placeholder="Booking ID…" style="flex:1;min-width:0;padding:6px 9px;border:1px solid #d3d8de;border-radius:4px;font-size:13px;" />
           <button id="taChangeFetch" style="flex:0 0 auto;padding:6px 10px;border:1px solid #d3d8de;border-radius:4px;background:#fff;cursor:pointer;font-size:12px;">Fetch</button>
         </div>
-        <div style="margin-top:8px;padding-top:8px;border-top:1px dashed ${THEME.border};">
-          <div style="display:flex;gap:5px;">
-            <input id="taIssueReason" type="text" placeholder="Reason…" style="flex:1;min-width:0;padding:6px 8px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;color:${THEME.text};" />
-            <button id="taRenameBtn" style="flex:0 0 auto;padding:6px 9px;border:1px solid ${THEME.primary};border-radius:4px;background:#fff;color:${THEME.primary};font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">✏️ Rename</button>
-          </div>
-          <div id="taRenamePreview" style="font-size:10px;color:${THEME.muted};margin-top:4px;word-break:break-word;"></div>
-        </div>
         ${openBookingHtml}
       `;
       document.getElementById('taPostNote').addEventListener('click', onPostNote);
@@ -883,7 +1207,6 @@
       const supBtn = document.getElementById('taSupplierEmailBtn');
       if (supBtn) supBtn.addEventListener('click', onSupplierEmail);
       wireChangeBooking();
-      wireRenameSubject(booking);
       wireAiReconfirmation(booking.internalBookingId);
     } else {
       // A failed lookup is a starting point, not a dead end: the agent can still
@@ -901,6 +1224,8 @@
     }
 
     renderMemberPanel();
+    renderTicketPanel();
+    reanchorRail();
   }
 
   // Rebuilds the subject as "bookingId / supplierId / reason" — the Freshdesk
@@ -908,21 +1233,23 @@
   // Only the two references are structural; the reason is optional free text,
   // because the preset list never covered what agents actually needed to write
   // and a rename to the bare references is a useful rename on its own.
-  function wireRenameSubject(booking) {
+  function wireRenameSubject(booking, ticketId) {
     const reason = document.getElementById('taIssueReason');
     const btn = document.getElementById('taRenameBtn');
     const preview = document.getElementById('taRenamePreview');
     if (!reason || !btn || !preview) return;
 
+    // With booking refs the typed text is appended to them; without any it is
+    // the whole subject.
     const buildSubject = () =>
       [booking.internalBookingId, booking.supplierId, reason.value.trim()].filter(Boolean).join(' / ');
 
     const sync = () => {
-      const noBooking = !booking.internalBookingId;
-      btn.disabled = noBooking;
+      const subject = buildSubject();
+      btn.disabled = !subject;
       btn.style.opacity = btn.disabled ? '0.5' : '1';
       btn.style.cursor = btn.disabled ? 'not-allowed' : 'pointer';
-      preview.textContent = noBooking ? '⚠️ No booking ID — rename disabled' : '→ ' + buildSubject();
+      preview.textContent = subject ? '→ ' + subject : '';
     };
     reason.oninput = sync;
     sync();
@@ -934,8 +1261,8 @@
         try {
           // classification 'Reservations' is Zoho's counterpart to the ticket
           // type Freshdesk stamped on rename.
-          await zdPatch(`/tickets/${currentTicketId}`, { subject, classification: 'Reservations' });
-          if (currentTicketMeta) currentTicketMeta.subject = subject;
+          await zdPatch(`/tickets/${ticketId}`, { subject, classification: 'Reservations' });
+          if (ticketMetaCache[ticketId]) ticketMetaCache[ticketId].subject = subject;
           showToast('Subject renamed — reload the ticket to see it in Desk.', 'success');
         } catch (err) {
           showToast('Rename failed: ' + err.message, 'error');
@@ -965,16 +1292,21 @@
     const doFetch = async () => {
       const id = input.value.trim();
       if (!id) return;
+      const ticketId = currentTicketId;
       await withButtonLoading(fetchBtn, null, async () => {
         const res = await api.booking(id);
         if (!res.ok || !res.data.success) {
-          showToast('Booking not found: ' + (res.data.error || id), 'error');
+          if (isCurrentTicket(ticketId)) showToast('Booking not found: ' + (res.data.error || id), 'error');
           return;
         }
-        currentBookingId = id;
-        ticketBookingCache[currentTicketId] = res.data.bookingData;
-        renderBookingPanel();
-        recordBookingLink(id, 'manual');
+        // The agent picked this booking for ticketId, so it is linked there even
+        // if they have since moved on; the panel only follows if they have not.
+        ticketBookingCache[ticketId] = res.data.bookingData;
+        if (isCurrentTicket(ticketId)) {
+          currentBookingId = id;
+          renderBookingPanel();
+        }
+        recordBookingLink(ticketId, id, 'manual');
       });
     };
     fetchBtn.addEventListener('click', doFetch);
@@ -1114,6 +1446,7 @@
           el.onmouseout = () => { el.style.background = '#fff'; };
           el.onclick = async () => {
             const bid = el.dataset.bookingid;
+            const ticketId = currentTicketId;
             el.style.opacity = '0.5';
             el.style.background = '#fffbe6';
             const res = await api.booking(bid);
@@ -1123,10 +1456,12 @@
               showToast('Booking not found: ' + bid, 'error');
               return;
             }
-            currentBookingId = bid;
-            ticketBookingCache[currentTicketId] = res.data.bookingData;
-            renderBookingPanel();
-            recordBookingLink(bid, 'manual');
+            ticketBookingCache[ticketId] = res.data.bookingData;
+            if (isCurrentTicket(ticketId)) {
+              currentBookingId = bid;
+              renderBookingPanel();
+            }
+            recordBookingLink(ticketId, bid, 'manual');
           };
         });
       };
@@ -1192,7 +1527,9 @@
       // Search results carry no login URL. Pull the member's profile so the
       // genuine token-based link (and the fuller field set) replaces the stub.
       if (primary && u.id) {
+        const ticketId = currentTicketId;
         api.user(u.id).then((res) => {
+          if (!isCurrentTicket(ticketId)) return;   // maybeSyncMember below writes to the ticket
           if (!res.ok || !res.data || !res.data.user) return;
           if (!panelUserOverride || String(panelUserOverride.id) !== String(u.id)) return;
           const full = res.data.user;
@@ -1243,6 +1580,7 @@
     // the same empty state the agent would have seen anyway. Which address we
     // guessed is not a fact worth putting on screen.
     const runQuietSearch = async (q) => {
+      const ticketId = currentTicketId;
       const box = document.createElement('div');
       box.style.cssText = 'padding:12px 0;text-align:center;';
       box.innerHTML = spinnerHtml(18);
@@ -1252,6 +1590,9 @@
       let res = null;
       try { res = await api.findUser(q); } catch (err) { console.warn('[ta] member auto-lookup failed: ' + err.message); }
       box.remove();
+      // A match found for the previous ticket's contact must not become this
+      // ticket's member — selecting it can repoint this ticket's contact.
+      if (!isCurrentTicket(ticketId)) return;
       if (!res || !res.ok) {
         if (res) console.warn('[ta] member auto-lookup failed: ' + ((res.data && res.data.error) || res.status));
         if (emptyMsg) emptyMsg.style.display = '';
@@ -1305,12 +1646,12 @@
   // Recorded as soon as a booking is established for a ticket, so the booking
   // becomes a durable key instead of something re-extracted on every visit.
   // Failure here is non-fatal — the panel still works, we just lose the link.
-  async function recordBookingLink(bookingId, source) {
-    if (!bookingId || !currentTicketId) return;
-    const meta = currentTicketMeta || {};
+  async function recordBookingLink(ticketId, bookingId, source) {
+    if (!bookingId || !ticketId) return;
+    const meta = ticketMetaCache[ticketId] || {};
     try {
       const res = await api.linkTicketBooking({
-        ticketId: currentTicketId,
+        ticketId,
         bookingId,
         ticketNumber: meta.ticketNumber || null,
         subject: meta.subject || null,
@@ -1321,8 +1662,8 @@
     } catch (err) {
       console.warn('[ta] link failed:', err.message);
     }
-    delete duplicateCache[currentTicketId];
-    loadDuplicates(true);
+    delete duplicateCache[ticketId];
+    if (isCurrentTicket(ticketId)) loadDuplicates(true);
   }
 
   // ===== DUPLICATE SEARCH =====
@@ -1394,11 +1735,11 @@
     };
   }
 
-  function mergeDuplicates(groups) {
+  function mergeDuplicates(groups, selfId) {
     const seen = new Map();
     groups.forEach((rows) => {
       rows.forEach((row) => {
-        if (String(row.id) === String(currentTicketId)) return;
+        if (String(row.id) === String(selfId)) return;
         const existing = seen.get(row.id);
         if (!existing) { seen.set(row.id, row); return; }
         row.matchedBy.forEach((m) => {
@@ -1463,8 +1804,9 @@
 
   async function loadDuplicates(force) {
     const host = document.getElementById('taDuplicates');
-    if (!host || !currentTicketId) return;
-    if (!force && duplicateCache[currentTicketId]) { renderDuplicates(); return; }
+    const ticketId = currentTicketId;
+    if (!host || !ticketId) return;
+    if (!force && duplicateCache[ticketId]) { renderDuplicates(); return; }
 
     const terms = collectDuplicateTerms();
     if (!terms.length) {
@@ -1478,25 +1820,26 @@
       zdSearchTickets(t.value).then((rs) => rs.map((row) => normalizeSearchRow(row, t.label, t.value)))
     );
     const dbLookup = currentBookingId
-      ? api.bookingTickets(currentBookingId, currentTicketId)
+      ? api.bookingTickets(currentBookingId, ticketId)
           .then((r) => (r.ok ? (r.data.tickets || []).map(normalizeDbRow) : []))
           .catch(() => [])
       : Promise.resolve([]);
 
     const groups = await Promise.all([dbLookup, ...searches]);
-    const merged = await enrichLinkedRows(mergeDuplicates(groups));
-    duplicateCache[currentTicketId] = merged;
-    renderDuplicates();
+    const merged = await enrichLinkedRows(mergeDuplicates(groups, ticketId));
+    duplicateCache[ticketId] = merged;
+    if (isCurrentTicket(ticketId)) renderDuplicates();
   }
 
   async function runManualDuplicateSearch(term) {
+    const ticketId = currentTicketId;
     const rows = await zdSearchTickets(term, { verify: false });
-    const existing = duplicateCache[currentTicketId] || [];
-    duplicateCache[currentTicketId] = mergeDuplicates([
+    const existing = duplicateCache[ticketId] || [];
+    duplicateCache[ticketId] = mergeDuplicates([
       existing,
       rows.map((t) => normalizeSearchRow(t, 'manual search', term)),
-    ]);
-    renderDuplicates();
+    ], ticketId);
+    if (isCurrentTicket(ticketId)) renderDuplicates();
   }
 
   function renderDuplicates() {
@@ -1607,6 +1950,7 @@
     };
     go.onclick = run;
     q.onkeydown = (e) => { if (e.key === 'Enter') run(); };
+    reanchorRail();
   }
 
   // ===== WRITE BACK TO ZOHO =====
@@ -1694,7 +2038,8 @@
   }
 
   async function syncTicketContact(user, silent) {
-    const meta = currentTicketMeta || {};
+    const ticketId = currentTicketId;
+    const meta = ticketMetaCache[ticketId] || {};
     const memberEmail = usableEmail(user && user.email);
     if (!memberEmail) {
       if (!silent) showToast('This TA member has no usable email address.', 'warning');
@@ -1722,7 +2067,7 @@
         return changed;
       }
 
-      await zdPatch(`/tickets/${currentTicketId}`, patch);
+      await zdPatch(`/tickets/${ticketId}`, patch);
 
       // Confirm the write rather than trusting a 200. `email` is the address the
       // native reply composer addresses, so a PATCH that silently did not stick
@@ -1731,7 +2076,7 @@
       // regression, it is not a known fault.
       let live = null;
       try {
-        live = await zdGet(`/tickets/${currentTicketId}`);
+        live = await zdGet(`/tickets/${ticketId}`);
       } catch (e) {
         console.warn('[ta] could not verify the ticket write:', e.message);
       }
@@ -1752,7 +2097,7 @@
         // Desk read ticket.email when the page loaded and does not read it again,
         // so a composer opened in this page session still addresses the old
         // recipient. Hand that repair to the composer watcher.
-        queueRecipientFix(staleEmail, patch.email);
+        if (isCurrentTicket(ticketId)) queueRecipientFix(staleEmail, patch.email);
       }
 
       showToast('Ticket updated: ' + changed.join(' · '), 'success');
@@ -1782,11 +2127,12 @@
   // whoever clicked — the reason this is an overlay and not the OAuth widget.
   async function onPostNote(e) {
     const btn = e.currentTarget;
-    const bd = ticketBookingCache[currentTicketId];
+    const ticketId = currentTicketId;
+    const bd = ticketBookingCache[ticketId];
     if (!bd || !bd.noteHtml) { showToast('No note to post.', 'error'); return; }
     await withButtonLoading(btn, 'Posting…', async () => {
       try {
-        await postComment(currentTicketId, bd.noteHtml);
+        await postComment(ticketId, bd.noteHtml);
         showToast('Note posted.', 'success');
       } catch (err) {
         showToast(err.message, 'error');
@@ -1806,9 +2152,10 @@
     const loginLine = user.loginLink ? `<div><strong>Login:</strong> <a href="${user.loginLink}" target="_blank">Login as User</a></div>` : '';
     const profileLine = user.profileLink ? `<div><strong>Profile:</strong> <a href="${user.profileLink}" target="_blank">Open Full Profile</a></div>` : '';
     const noteHtml = `<div style="font-family:system-ui,sans-serif;font-size:13px;line-height:1.8;"><h4 style="margin:0 0 8px;font-size:14px;">👤 Member Details</h4>${lines}${loginLine}${profileLine}</div>`;
+    const ticketId = currentTicketId;
     await withButtonLoading(btn, null, async () => {
       try {
-        await postComment(currentTicketId, noteHtml);
+        await postComment(ticketId, noteHtml);
         showToast('Member note posted.', 'success');
       } catch (err) {
         showToast(err.message, 'error');
@@ -2009,6 +2356,7 @@
 
       body.insertAdjacentElement('afterend', box);
       btn.style.background = 'rgba(111,66,193,0.18)';
+      const boxTicketId = getZohoTicketId();   // the conversation this box sits in
 
       box.querySelector('.ta-conv-post').addEventListener('click', async (ev) => {
         ev.preventDefault();
@@ -2016,7 +2364,7 @@
         const lineHtml = translated.map((l) => `<div>${escapeHtml(l)}</div>`).join('');
         await withButtonLoading(ev.currentTarget, '⏳', async () => {
           try {
-            await postComment(currentTicketId, `<div style="font-family:system-ui,sans-serif;font-size:13px;line-height:1.6;"><h4 style="margin:0 0 8px;">🌐 Translated message</h4>${lineHtml}</div>`);
+            await postComment(boxTicketId, `<div style="font-family:system-ui,sans-serif;font-size:13px;line-height:1.6;"><h4 style="margin:0 0 8px;">🌐 Translated message</h4>${lineHtml}</div>`);
             showToast('Translation posted as a note.', 'success');
           } catch (err) {
             showToast('Failed to post: ' + err.message, 'error');
@@ -2141,6 +2489,9 @@
   // Merge IN: read the duplicate's messages, pick one, bring it into this ticket
   // and close the duplicate.
   async function showMergeInModal(dup, triggerBtn) {
+    // The modal outlives navigation, so "this ticket" is fixed when it opens.
+    const ticketId = currentTicketId;
+    const mineNumber = (ticketMetaCache[ticketId] || {}).ticketNumber || null;
     let data;
     try {
       data = await withButtonLoading(triggerBtn, '⏳', () => fetchTicketMessages(dup.id));
@@ -2155,25 +2506,26 @@
     });
     const hint = document.createElement('div');
     hint.style.cssText = `font-size:11px;color:${THEME.subtle};margin-bottom:10px;`;
-    hint.textContent = `Pick a message to merge into #${(currentTicketMeta && currentTicketMeta.ticketNumber) || currentTicketId} — #${num} will be closed.`;
+    hint.textContent = `Pick a message to merge into #${mineNumber || ticketId} — #${num} will be closed.`;
     body.appendChild(hint);
     const list = document.createElement('div');
     body.appendChild(list);
 
     buildMessageList(list, data.messages, '📥 Merge in', async (html, btn) => {
-      if (!window.confirm(`Bring this message into #${(currentTicketMeta && currentTicketMeta.ticketNumber) || currentTicketId} and close #${num}?`)) return;
+      if (!window.confirm(`Bring this message into #${mineNumber || ticketId} and close #${num}?`)) return;
       await withButtonLoading(btn, '⏳ Merging…', async () => {
         try {
           await mergeTickets({
             sourceId: dup.id,
             sourceNumber: dup.ticketNumber,
-            targetId: currentTicketId,
-            targetNumber: currentTicketMeta && currentTicketMeta.ticketNumber,
+            targetId: ticketId,
+            targetNumber: mineNumber,
             html,
           });
           document.getElementById('taMergeIn').remove();
           showToast(`Merged from #${num} — it has been closed.`, 'success');
-          loadDuplicates(true);
+          delete duplicateCache[ticketId];
+          if (isCurrentTicket(ticketId)) loadDuplicates(true);
         } catch (err) {
           showToast('Merge failed: ' + err.message, 'error');
         }
@@ -2184,15 +2536,16 @@
   // Merge OUT: pick a message from THIS ticket, push it to the duplicate, and
   // close this one. The chosen text is editable before sending.
   async function showMergeOutModal(dup, triggerBtn) {
+    const ticketId = currentTicketId;   // pinned: the modal outlives navigation
     let data;
     try {
-      data = await withButtonLoading(triggerBtn, '⏳', () => fetchTicketMessages(currentTicketId));
+      data = await withButtonLoading(triggerBtn, '⏳', () => fetchTicketMessages(ticketId));
     } catch (err) {
       showToast('Could not load this ticket: ' + err.message, 'error');
       return;
     }
     const num = dup.ticketNumber || dup.id;
-    const mine = (currentTicketMeta && currentTicketMeta.ticketNumber) || currentTicketId;
+    const mine = (ticketMetaCache[ticketId] || {}).ticketNumber || ticketId;
     const { body } = createModal('taMergeOut', `Merge #${mine} → #${num}`, {
       style: 'top:50%;left:50%;transform:translate(-50%,-50%);width:680px;max-width:92vw;max-height:84vh;',
       zIndex: 1000001,
@@ -2235,15 +2588,16 @@
       await withButtonLoading(confirmBtn, '⏳ Merging…', async () => {
         try {
           await mergeTickets({
-            sourceId: currentTicketId,
-            sourceNumber: currentTicketMeta && currentTicketMeta.ticketNumber,
+            sourceId: ticketId,
+            sourceNumber: (ticketMetaCache[ticketId] || {}).ticketNumber || null,
             targetId: dup.id,
             targetNumber: dup.ticketNumber,
             html: editor.innerHTML,
           });
           document.getElementById('taMergeOut').remove();
           showToast(`Merged #${mine} into #${num} — this ticket is closed.`, 'success');
-          loadDuplicates(true);
+          delete duplicateCache[ticketId];
+          if (isCurrentTicket(ticketId)) loadDuplicates(true);
         } catch (err) {
           showToast('Merge failed: ' + err.message, 'error');
         }
@@ -2367,13 +2721,14 @@
   }
 
   async function openSupplierEmail() {
-    const bd = ticketBookingCache[currentTicketId];
+    const ticketId = currentTicketId;
+    const bd = ticketBookingCache[ticketId];
     if (!bd || !bd.booking) { showToast('No booking loaded.', 'error'); return; }
     const agentName = promptForAgentName(false);
     if (!agentName) { showToast('A sender name is needed to send supplier email.', 'warning'); return; }
     let from = { options: [], chosen: null };
     try {
-      from = await pickFromAddress(currentTicketId, currentTicketMeta && currentTicketMeta.departmentId);
+      from = await pickFromAddress(ticketId, (ticketMetaCache[ticketId] || {}).departmentId);
     } catch (err) {
       console.warn('[ta] from-address lookup failed:', err.message);
     }
@@ -2381,14 +2736,17 @@
       showToast('No active, verified sender address for this department — cannot send.', 'error');
       return;
     }
-    showSupplierEmailModal(bd, agentName, from);
+    if (!isCurrentTicket(ticketId)) return;   // moved on while the From list loaded
+    showSupplierEmailModal(bd, agentName, from, ticketId);
   }
 
   function onSupplierEmail(e) {
     return withButtonLoading(e.currentTarget, '⏳', openSupplierEmail);
   }
 
-  function showSupplierEmailModal(bd, agentName, from) {
+  // ticketId is the ticket the modal was opened on; Send goes there even if the
+  // agent has navigated since, because the body is that ticket's booking.
+  function showSupplierEmailModal(bd, agentName, from, ticketId) {
     const { booking, details, user, supplier } = bd;
     const stripHtml = (x) => (x ? String(x).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : '');
     const supplierName = stripHtml(booking.supplierName).replace(/\s*\(\d+\)\s*$/, '');
@@ -2441,7 +2799,7 @@
       const name = promptForAgentName(true);
       if (name) {
         document.getElementById('taSupplierEmail').remove();
-        showSupplierEmailModal(bd, name, from);
+        showSupplierEmailModal(bd, name, from, ticketId);
       }
     };
 
@@ -2470,7 +2828,7 @@
             fromEmailAddress,
             to,
           };
-          await zdPost(`/tickets/${currentTicketId}/sendReply`, payload);
+          await zdPost(`/tickets/${ticketId}/sendReply`, payload);
           showToast('Supplier email sent.', 'success');
           document.getElementById('taSupplierEmail').remove();
         } catch (err) {
@@ -2524,7 +2882,7 @@
     let ctx = null;
     try {
       ctx = await fetchTicketContext(ticketId);
-      currentTicketMeta = {
+      const meta = {
         ticketNumber: ctx.ticket.ticketNumber || null,
         subject: ctx.ticket.subject || null,
         status: ctx.ticket.status || null,
@@ -2537,8 +2895,13 @@
         ticketEmail: ctx.ticket.email || null,
         departmentId: ctx.ticket.departmentId || null,
       };
+      ticketMetaCache[ticketId] = meta;
+      if (!isCurrentTicket(ticketId)) return;
+      currentTicketMeta = meta;
+      currentChatThreadId = ctx.chatThreadId;
     } catch (err) {
       console.error('[ta] ticket read failed:', err);
+      if (!isCurrentTicket(ticketId)) return;
       if (!haveBooking) {
         noteFailure('Could not read the ticket: ' + err.message);
         ticketBookingCache[ticketId] = null;
@@ -2571,6 +2934,7 @@
       if (AI_ENABLED) {
         renderPanelLoading();
         const ext = await api.extract({ subject: ctx.subject, description: ctx.description });
+        if (!isCurrentTicket(ticketId)) return;
         if (!ext.ok) {
           ticketBookingCache[ticketId] = null;
           noteFailure('Could not read a booking reference: ' + ((ext.data && ext.data.error) || 'extraction failed'));
@@ -2585,6 +2949,7 @@
         // Change Booking, which writes the link for next time.
         renderPanelLoading();
         const linked = await api.ticketBooking(ticketId);
+        if (!isCurrentTicket(ticketId)) return;
         if (linked.ok && linked.data && linked.data.link) bookingId = linked.data.link.booking_id;
       }
 
@@ -2598,6 +2963,7 @@
 
       renderPanelLoading();
       const res = await api.booking(bookingId);
+      if (!isCurrentTicket(ticketId)) return;
       if (!res.ok || !res.data.success) {
         // A reference resolved but TA has no such booking — a common, recoverable
         // state (typo, supplier ref, cancelled record, or a stale link row).
@@ -2613,11 +2979,12 @@
       renderBookingPanel();
       // Re-runs the duplicate search now that booking ID and supplier ref are
       // available as additional terms.
-      recordBookingLink(bookingId, 'auto');
+      recordBookingLink(ticketId, bookingId, 'auto');
       const bookingUser = res.data.bookingData && res.data.bookingData.user;
       if (bookingUser) maybeSyncMember(bookingUser);
     } catch (err) {
       console.error('[ta] load failed:', err);
+      if (!isCurrentTicket(ticketId)) return;
       ticketBookingCache[ticketId] = null;
       noteFailure('Booking lookup failed: ' + err.message);
       seedMemberLookupFromTicket();
@@ -2833,6 +3200,7 @@
   console.log('[ta] MWR Zoho Tools loaded');
 
   function start() {
+    installRailDrag();
     hookNavigation();
     checkTicketChange();
     // Desk re-renders the conversation list on SPA nav and lazy load, so the

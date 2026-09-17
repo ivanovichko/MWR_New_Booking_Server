@@ -71,3 +71,42 @@ still running the old map. Time went into re-checking the parser before
 - **Finish a backend fix with the deploy question.** Render builds from GitHub
   and pushes need the user's word, so say explicitly "this does nothing until it
   is pushed" rather than reporting the fix as done.
+
+## Never read "the current ticket" after an await (2026-09-17)
+
+Opening ticket A and moving to B while A's booking lookup was in flight wrote
+A's booking into B's `ticket_bookings` row — permanently, since B then resolved
+to it on every visit — and auto-repointed B's Desk contact at A's member. Every
+async flow re-read `currentTicketId` / `currentTicketMeta` after awaiting TA or
+Render, and a cold Render holds that window open for ~30s. The same shape was in
+the manual booking picks, the other-tickets cache, and the merge and supplier
+email modals, which outlive navigation.
+
+- **In an SPA, pin the entity at the start of every async flow** and write only
+  to the pinned id. Globals may drive rendering, never writes.
+- **After each await, check the pin is still current before touching shared
+  state or the screen.** Writes that are correct for the pinned entity may still
+  go ahead; state and UI for the new one must not be touched.
+- **Anything that outlives navigation (modals, timers, `.then`) pins when it
+  starts**, not when the user finally clicks.
+- **Prove a race by reproducing it on the old code first.** The jsdom harness
+  that navigates mid-request showed the two bad writes before the fix and none
+  after — a stronger claim than reading the diff.
+
+## Show the interaction model before building it (2026-09-17)
+
+"Draggable, but pinned together" was built as one stack moving as a unit. What
+was meant was panels that dock around TA Booking and can be rearranged. The
+words fit both; I picked one and built it, and the whole drag module was thrown
+away.
+
+- **For UI interaction models — layouts, drag behaviour, what a toggle
+  persists — show the candidate shapes as previews and let the user pick before
+  writing code.** A three-option ASCII preview settled "snap to sides vs free
+  offsets vs reorder in a column" in one answer.
+- **Test layout in a real browser, not only jsdom.** jsdom has no layout; the
+  anchor drift only showed up in Chrome, and so did its cause.
+- **Know what a background tab does not run.** ResizeObserver and
+  requestAnimationFrame deliver nothing in a hidden tab. Anything that must hold
+  while a page loads out of sight has to be driven synchronously by the code
+  that changes the DOM, with observers as a supplement.

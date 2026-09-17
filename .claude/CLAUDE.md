@@ -241,28 +241,44 @@ TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
 `@updateURL` / `@downloadURL`.
 
 **Injected UI:**
-- **Rail** — one floating right-rail column holding three independent
-  collapsible cards, built by `buildCard` and repaired by `injectPanels`:
-  **TA Booking**, **TA Member**, **Other tickets**. Only the booking card's header
-  drags the rail; each card's `–`/`+` collapses its own body.
-- **TA Booking** — booking table (Status from list column 12; Hotel phone as TA
-  prints it, comma lists included; CXL = the penalty date, or a small
+- **Rail** — four independent collapsible cards: **TA Booking** is the anchor,
+  and **TA Member**, **Ticket**, **Other tickets** dock to its top, left, right
+  or bottom, stacking with whatever is already on that side. `#taRail` is a
+  fixed 3x3 CSS grid (zones `taZone-top/left/right/bottom` around Booking; an
+  empty zone is `display:none`). Dragging Booking's header moves everything;
+  dragging a docked card's header lifts it, a dashed placeholder shows where it
+  will dock (side from the cursor vs Booking's rect — `dockSideFor`; slot from
+  the cursor vs that side's cards — `insertIndexFor`), `Esc` cancels.
+  `railState = { anchor, zones }`, where `anchor` is Booking's own top-left:
+  `reanchorRail` re-positions the grid so Booking stays put while docked cards
+  change size. It runs synchronously after the overlay's renders and collapses,
+  on resize and tab show, and from a ResizeObserver — never rely on the observer
+  alone, it gets no frames in a background tab. 📌 in Booking's header pins the
+  whole layout to GM storage (`ta_rail_layout`), restores it on every page, and
+  locks all drags; unpinned changes last the page session. Default: Booking top
+  right, the other three docked left. Saved zones pass through `normaliseZones`,
+  so a card added later can never be hidden by an old saved layout. Drag
+  listeners are installed once per page (`installRailDrag`).
+- **TA Booking** — booking table (Status from list column 12, worded
+  Confirmed (plain) / Pending (yellow) / Cancelled (red bold); Days until reads
+  `N days`, `Today` (red bold) or `Passed (N days)` (yellow); Hotel phone as TA
+  prints it, comma lists included; Canc. Policy = the penalty date, or a small
   Non-refundable / Refundable tag, hover for the supplier's policy text — the
   Refundable column decides refundability because the policy sentence is in the
   supplier's language; AI Reconfirm badge toggles TA's reconfirmation detail
-  under the table), then Post Note / ✉ Email supplier over View
-  Note / 🔍 Change, then Rename Subject. The rename reason is optional free text (the
-  preset issue list was dropped) — leave it empty and the subject is just
-  `bookingId / supplierId`; Rename is disabled only when there is no booking ID.
-  The other-ticket search matches on those references, not the reason.
+  under the table; row order Booking ID · Supplier ID · Type · Status · Supplier
+  · Hotel · Hotel phone · Room Type · Bed Types · Guest · Check-In · Check-Out ·
+  Days until · Canc. Policy · Arrival time · Requests · AI Reconfirm), then Post
+  Note / ✉ Email supplier over View Note / 🔍 Change.
   While a lookup is in flight the body is a bare spinner (`renderPanelLoading`,
   keyframe from `ensureStyles`); when nothing is found it is the booking-search
-  field alone (prefilled with the stale reference, if there was one) — why it came up empty is a `[ta]` console warning (`noteFailure`), not
-  panel text. `wireChangeBooking` wires that field in both of its shapes: on its
-  own here, and behind the 🔍 Change toggle once a booking is on screen. There
-  is no "Fetch user" button: the Member card already searches the ticket contact
-  on its own, and an agent who wants a different member types it into that
-  card's own search.
+  field alone (prefilled with the stale reference, if there was one) — why it
+  came up empty is a `[ta]` console warning (`noteFailure`), not panel text.
+  `wireChangeBooking` wires that field in both of its shapes: on its own here,
+  and behind the 🔍 Change toggle once a booking is on screen. There is no
+  "Fetch user" button: the Member card already searches the ticket contact on
+  its own, and an agent who wants a different member types it into that card's
+  own search.
 - **TA Member** — Profile + Reservations tabs, Find Member, Post Member Note.
   Rendered by `renderMemberPanel`, which both `renderBookingPanel` and
   `renderPanelMessage` call, so a booking lookup in flight never blanks a member
@@ -272,6 +288,13 @@ TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
   miss falls back to the ordinary empty state rather than announcing itself. One
   hit is taken, several are offered under "Possible matches". The agent's own
   search (`doFind`, behind 🔍 Find member) is unchanged and reports normally.
+- **Ticket** — actions on the Desk ticket itself; for now Rename Subject
+  (`renderTicketPanel`, redrawn with the booking card since the subject is built
+  from the booking's references; a typed reason survives redraws on the same
+  ticket). One `Subject…` field: with booking refs the typed text is appended
+  (`bookingId / supplierId / <typed>`, typed part optional); with none the typed
+  text is the whole subject. Disabled only when the result would be empty. The
+  other-ticket search matches on the references, not the free text.
 - **Other tickets** (was "Duplicates") — merged from a Desk ticket search and
   the link table. Each row offers `View` (preview, and merge that ticket into
   this one) and `📤 Merge out`. Desk has no merge endpoint; merge is reproduced
@@ -296,6 +319,14 @@ TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
   `trapKeyEventsForModal` stops Desk hotkeys firing while typing.
 - `api` — one object holding every backend call; all URL and body shapes live
   there.
+- **Ticket pinning** (`isCurrentTicket`, `ticketMetaCache`) — the rule every
+  async flow follows. Capture `const ticketId = currentTicketId` when the flow
+  starts; every write (link row, contact PATCH, rename, notes, supplier email,
+  merges, caches) goes to that id; panel state and rendering happen only while
+  `isCurrentTicket(ticketId)`. Never read `currentTicketId` / `currentTicketMeta`
+  after an `await`. Breaking this linked bookings to the wrong ticket and
+  repointed contacts across tickets — Render's cold start makes the window ~30s.
+  Modals that outlive navigation (merge, supplier email) pin when they open.
 - `zdRequest` / `installTokenObserver` — same-origin Desk calls; the CSRF token
   is captured by patching `fetch` and `XMLHttpRequest.setRequestHeader`.
 - In-memory caches, reset on full reload: `ticketBookingCache`,
