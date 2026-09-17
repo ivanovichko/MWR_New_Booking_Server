@@ -8,7 +8,7 @@ const { buildNoteHtml }                  = require('./services/noteBuilder');
 const { lookupSupplier }                 = require('./services/supplierService');
 const { translate }                      = require('./services/translateService');
 const { taGet, taPost }                  = require('./services/taAuthService');
-const { extractBookingId, fetchAndCacheBooking } = require('./services/bookingService');
+const { extractBookingId, fetchAndCacheBooking, fetchAiReconfirmation } = require('./services/bookingService');
 const { confirmTicketZoho } = require('./services/zohoTicketActionService');
 const { exchangeGrantToken, listOrganizations, describeConfig, postComment } = require('./services/zohoDeskService');
 const {
@@ -127,10 +127,17 @@ const bookingHandler = safeRoute(async (req, res) => {
 
   const cached = await getCachedBooking(bookingId);
   if (cached && cached.parsed) {
+    // Everything is re-parsed from the stored raw TA payloads rather than served
+    // from `parsed`, so a parser fix (a shifted column, a new detail field)
+    // reaches bookings cached before it without flushing the cache.
     bookingData = { ...cached.parsed, booking: parseDataRow(cached.data_row) };
     if (cached.user_html) bookingData.user = parseUserHtml(cached.user_html);
     if (!bookingData.supplier) bookingData.supplier = lookupSupplier(bookingData.booking.supplierName);
-    if (cached.booking_html) cleanHtmlForNote = parseBookingHtml(cached.booking_html).cleanHtml;
+    if (cached.booking_html) {
+      const fromHtml = parseBookingHtml(cached.booking_html);
+      bookingData.details = fromHtml.details;
+      cleanHtmlForNote = fromHtml.cleanHtml;
+    }
   } else {
     const fetched = await fetchAndCacheBooking(bookingId);
     bookingData = fetched;
@@ -144,6 +151,14 @@ const bookingHandler = safeRoute(async (req, res) => {
   );
   console.log(`[booking] ${bookingId} (${cached ? 'cache' : 'live'})`);
   res.json({ success: true, bookingData });
+});
+
+// Never cached: the point is to see the hotel's latest answer.
+const aiReconfirmationHandler = safeRoute(async (req, res) => {
+  const bookingId = req.params.id;
+  const entries = await fetchAiReconfirmation(bookingId);
+  console.log(`[ai-reconf] ${bookingId} → ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`);
+  res.json({ success: true, entries });
 });
 
 const findUserHandler = safeRoute(async (req, res) => {
@@ -217,6 +232,7 @@ const translateHandler = safeRoute(async (req, res) => {
 
 for (const prefix of ['/api', '/zoho']) {
   app.get(`${prefix}/booking/:id`,               bookingHandler);
+  app.get(`${prefix}/booking/:id/ai-reconfirmation`, aiReconfirmationHandler);
   app.post(`${prefix}/find-user`,                findUserHandler);
   app.get(`${prefix}/user/:id`,                  userHandler);
   app.get(`${prefix}/user/:id/reservations`,     reservationsHandler);

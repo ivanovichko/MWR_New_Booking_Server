@@ -45,6 +45,18 @@ function extractAiReconfirmation(actionsCell) {
 }
 
 // ─── Parse DataTables row into structured booking object ─────────────────────
+// These are positional indices into TA's bookings DataTable, so they break
+// silently whenever TA adds a column: nothing throws, every field past the
+// insertion point just holds its neighbour's value. That happened — TA inserted
+// column 27 "Cruise Supplier Net", which pushed everything after it down by one
+// and surfaced as "Check-In: Kagoshima" (the destination city) in the booking
+// panel and note.
+//
+// The map below was re-derived from the live table headers on 2026-09-16, not
+// adjusted by guesswork. 0–26 were unaffected and are unchanged. If this drifts
+// again, read `table thead th` on /admin/bookings rather than counting by hand:
+// the headers name every column, and the non-orderable set in bookingService
+// (also header-derived) is a second, independent check on the same alignment.
 function parseDataRow(row) {
   const v = (i) => {
     const val = row[i];
@@ -86,31 +98,48 @@ function parseDataRow(row) {
     memberSavings:          v(24),
     earnedTC:               v(25),
     netPrice:               v(26),
-    netPlusFactor:          v(27),
-    pAndL:                  v(28),
-    turboDiscount:          v(29),
-    membershipPrice:        v(31),
-    tripProtectionPrice:    v(32),
-    healthInsurancePrice:   v(33),
+    cruiseSupplierNet:      v(27),
+    netPlusFactor:          v(28),
+    pAndL:                  v(29),
+    turboDiscount:          v(30),
+    // 31 is "Price Update in Revalidation", deliberately unnamed.
+    membershipPrice:        v(32),
+    tripProtectionPrice:    v(33),
+    healthInsurancePrice:   v(34),
 
     // Destination & dates
-    destinationCountry:     v(34),
-    destinationCity:        v(35),
-    checkIn:                v(36),
-    checkOut:               v(37),
-    locationFrom:           v(38),
-    locationTo:             v(39),
-    returnLocationFrom:     v(40),
-    returnLocationTo:       v(41),
+    destinationCountry:     v(35),
+    destinationCity:        v(36),
+    checkIn:                v(37),
+    checkOut:               v(38),
+    locationFrom:           v(39),
+    locationTo:             v(40),
+    returnLocationFrom:     v(41),
+    returnLocationTo:       v(42),
+    // 43 Donation, 44 Failure Reason — unused.
 
-    // Voucher link — present for activity bookings (Viator etc.), col 44
+    // Voucher link — present for activity bookings (Viator etc.), col 45
     voucherUrl: (() => {
-      const cell = row[44];
+      const cell = row[45];
       if (!cell || typeof cell !== 'string') return null;
       const match = cell.match(/href=["']([^"']+)["'][^>]*title=["']View Voucher["']|title=["']View Voucher["'][^>]*href=["']([^"']+)["']/);
       return match ? (match[1] || match[2]) : null;
     })(),
   };
+}
+
+// ─── Earliest TA-formatted date in a string ───────────────────────────────────
+// TA writes dates into supplier text as "Oct 06, 2026". Returns that string for
+// the earliest one, verbatim, or null.
+const TA_DATE = /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2}),\s+(\d{4})\b/g;
+function earliestTaDate(text) {
+  if (!text) return null;
+  let best = null;
+  for (const m of text.matchAll(TA_DATE)) {
+    const t = Date.parse(`${m[1]} ${m[2]}, ${m[3]}`);
+    if (!Number.isNaN(t) && (!best || t < best.t)) best = { t, s: m[0] };
+  }
+  return best ? best.s : null;
 }
 
 // ─── Parse booking detail page HTML ──────────────────────────────────────────
@@ -170,9 +199,13 @@ function parseBookingHtml(html) {
       if (foundMap && el.tagName === 'P' && !hotelAddress) {
         hotelAddress = el.textContent.trim();
         el = el.nextElementSibling;
-        // phone is the next <p> with just a number
-        if (el && /^\d[\d\s]+$/.test(el.textContent.trim())) {
-          hotelPhone = el.textContent.trim();
+        // Phone is the next <p>. TA prints whatever the supplier gave it, often
+        // several numbers in one line ("5960596509400, 596596509400, 596509400")
+        // or grouped with spaces ("81 45 680 3322"); the old digits-and-spaces
+        // test rejected every comma list. Kept verbatim so no number is lost.
+        const phoneText = el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+        if (/^[+\d][\d\s,()+\-./]*$/.test(phoneText) && phoneText.replace(/\D/g, '').length >= 6) {
+          hotelPhone = phoneText;
         }
         break;
       }
@@ -250,6 +283,24 @@ function parseBookingHtml(html) {
   // ── Ground fields ─────────────────────────────────────────────────────────
   const departCompany = getField('Depart Companies:');
 
+  // ── Cancellation policy ───────────────────────────────────────────────────
+  // The policy sentence is in the supplier's language (French, Spanish,
+  // Japanese, Korean, English all seen), so nothing is inferred from its words —
+  // refundability comes from the list's Refundable column. What IS stable is the
+  // date: TA always injects it as "Oct 06, 2026", and it is when the penalty
+  // starts. Several tiers can appear, so the earliest one is the deadline.
+  const cxlH5 = h5s.find(h => /cancellation\s+policy/i.test(h.textContent));
+  let cancellationPolicy = null;
+  if (cxlH5) {
+    const parts = [];
+    for (let el = cxlH5.nextElementSibling; el && el.tagName !== 'H5'; el = el.nextElementSibling) {
+      const t = el.textContent.replace(/\s+/g, ' ').trim();
+      if (t) parts.push(t);
+    }
+    cancellationPolicy = parts.join(' ') || null;
+  }
+  const cancellationDeadline = earliestTaDate(cancellationPolicy);
+
   // Remove T&Cs, billing, scripts, styles, modals, forms
   ['script', 'style', '.modal', '.important_note_banner', 'form', 'link'].forEach(sel => {
     body.querySelectorAll(sel).forEach(el => el.remove());
@@ -315,6 +366,9 @@ function parseBookingHtml(html) {
       transferCarrierPhone,
       // Ground-specific
       departCompany,
+      // Hotel cancellation
+      cancellationPolicy,
+      cancellationDeadline,
     },
   };
 }

@@ -82,8 +82,12 @@ function buildDataTableParams(bookingId) {
     'order[0][column]': '1', 'order[0][dir]': 'desc',
     'search[value]': bookingId, 'search[regex]': 'false',
   });
-  const nonOrderable = [0, 9, 10, 19, 24, 25, 26, 27, 29, 30, 37, 38, 39];
-  for (let i = 0; i <= 44; i++) {
+  // Both the column count and the non-orderable set are read off the live table
+  // (`table thead th` on /admin/bookings). TA added column 27 "Cruise Supplier
+  // Net" — see the note on parseDataRow — so the table is 46 wide, and every
+  // non-orderable index from 27 up moved by one.
+  const nonOrderable = [0, 9, 10, 19, 24, 25, 26, 27, 28, 30, 31, 38, 39, 40];
+  for (let i = 0; i <= 45; i++) {
     params.append(`columns[${i}][data]`, i.toString());
     params.append(`columns[${i}][name]`, '');
     params.append(`columns[${i}][searchable]`, 'true');
@@ -165,4 +169,42 @@ async function fetchAndCacheBooking(bookingId) {
   return { booking, details, user, supplier, cleanHtml };
 }
 
-module.exports = { extractBookingId, fetchAndCacheBooking };
+// ─── AI reconfirmation detail ────────────────────────────────────────────────
+// What TA admin shows when the AI Reconfirmation button is clicked: its popup
+// POSTs the booking id to getAiZealBookingDetail and renders every attempt,
+// newest first. The hotel's answer (who confirmed, via which channel, their
+// confirmation number) sits in `api_response`, which is a JSON *string* and is
+// absent on attempts that never got past "sent to Zeal".
+async function fetchAiReconfirmation(bookingId) {
+  const data = await taPost(
+    'https://traveladvantage.com/admin/bookings/getAiZealBookingDetail',
+    new URLSearchParams({ bookingId }).toString(),
+    { Referer: 'https://traveladvantage.com/admin/bookings' },
+  );
+  return ((data && data.data) || []).map(normaliseAiReconfirmation);
+}
+
+function normaliseAiReconfirmation(entry) {
+  let api = {};
+  if (entry.api_response) {
+    try { api = typeof entry.api_response === 'string' ? JSON.parse(entry.api_response) : entry.api_response; }
+    catch { api = {}; }
+  }
+  const fields = {
+    status:        api.ReconfirmationStatus || entry.booking_status,
+    at:            entry.updated_at_webhook || entry.created_at,
+    emailSent:     String(entry.is_email_sent) === '1',
+    hcn:           api.HCN,
+    channel:       api.Channel,
+    pocName:       api.POCName,
+    pocDepartment: api.POCDepartment,
+    pocContact:    api.POCContact,
+    updatedBy:     api.UpdatedBy,
+    remark:        api.Remark,
+    reason:        api.Reason,
+  };
+  // Empty values dropped so the overlay can render "whatever is there".
+  return Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== null && v !== undefined && v !== ''));
+}
+
+module.exports = { extractBookingId, fetchAndCacheBooking, fetchAiReconfirmation, normaliseAiReconfirmation };

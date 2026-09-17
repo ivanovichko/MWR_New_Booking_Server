@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWR Zoho Tools
 // @namespace    https://traveladvantage.com
-// @version      0.14.0
+// @version      0.22.0
 // @description  TA booking tools for Zoho Desk — booking panel, duplicates, notes, supplier email, chat translation
 // @match        https://desk.zoho.com/agent/*
 // @grant        GM_xmlhttpRequest
@@ -76,15 +76,15 @@
   // Keyed by Zoho ticket id; survives SPA navigation, resets on full reload.
   const ticketBookingCache = {};
   const reservationsCache  = {};
+  const aiReconfCache      = {};  // bookingId -> normalised AI reconfirmation entries
   let panelUserOverride = null;   // member picked via Find member
   let currentTicketId   = null;
   let currentBookingId  = null;
   let currentTicketMeta = null;   // { ticketNumber, subject, status } for the link row
   const duplicateCache  = {};     // ticketId -> merged duplicate rows
   let dupIncludeClosed  = false;  // Zoho returns Closed tickets by default
-  let panelNotice       = null;   // { text, bookingId } when a lookup did not land
+  let panelNotice       = null;   // { text, bookingId } when a lookup did not land — console + Change-row prefill, never rendered
   let pendingMemberQuery = null;  // consumed by the Member section to auto-search
-  let pendingMemberAuto  = false; // true = seeded automatically, so auto-pick a lone hit
   let panelUserSource    = null;  // 'booking' | 'email' | 'name' | 'manual' — gates write-back
   let currentChatThreadId = null; // set when the ticket carries an ONLINE_CHAT thread
   const chatCache       = {};     // ticketId -> { lines, translated, trimmedMetadata }
@@ -306,6 +306,7 @@
     findUser:         (query)  => gmPost(`${BACKEND_URL}/api/find-user`, { query }),
     user:             (userId) => gmGet(`${BACKEND_URL}/api/user/${encodeURIComponent(userId)}`),
     userReservations: (userId) => gmGet(`${BACKEND_URL}/api/user/${encodeURIComponent(userId)}/reservations`),
+    aiReconfirmation: (id)     => gmGet(`${BACKEND_URL}/api/booking/${encodeURIComponent(id)}/ai-reconfirmation`),
     // Retried because it is idempotent and because Render's free tier sleeps: the
     // first call after an idle spell answers with a wake-up page rather than
     // JSON, which otherwise surfaces as a translation failure. Note, reply and
@@ -365,12 +366,32 @@
     setTimeout(() => toast.remove(), duration);
   }
 
+  // One <style> for the one thing an inline style attribute cannot express.
+  // Idempotent by id, like the rail's own self-heal check, because Desk can tear
+  // the head around on SPA navigation.
+  function ensureStyles() {
+    if (document.getElementById('taStyles')) return;
+    const style = document.createElement('style');
+    style.id = 'taStyles';
+    style.textContent = '@keyframes ta-spin{to{transform:rotate(360deg)}}';
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function spinnerHtml(size) {
+    const px = size || 20;
+    return `<span style="display:inline-block;width:${px}px;height:${px}px;box-sizing:border-box;`
+      + `border:2px solid ${THEME.border};border-top-color:${THEME.primary};border-radius:50%;`
+      + `animation:ta-spin .8s linear infinite;vertical-align:middle;"></span>`;
+  }
+
+  // innerHTML rather than textContent so the label can be the spinner. Every
+  // call site passes plain text or our own markup, never anything from TA.
   async function withButtonLoading(btn, loadingLabel, fn) {
-    const orig = btn.textContent;
+    const orig = btn.innerHTML;
     btn.disabled = true;
-    btn.textContent = loadingLabel || '⏳ Loading...';
+    btn.innerHTML = loadingLabel || spinnerHtml(12);
     try { return await fn(); }
-    finally { btn.disabled = false; btn.textContent = orig; }
+    finally { btn.disabled = false; btn.innerHTML = orig; }
   }
 
   function makeDraggable(modal, handle) {
@@ -541,10 +562,12 @@
   }
 
   // ===== PANELS =====
-  // Two independent cards in one rail. Duplicates deliberately does NOT live
-  // inside the booking card: duplicate detection has to work on tickets where no
-  // booking reference was ever found, which is exactly when an agent most needs
-  // to know the ticket is a repeat.
+  // Three independent collapsible cards in one rail: TA Booking, TA Member,
+  // Duplicates. Member and Duplicates deliberately do NOT live inside the
+  // booking card — both have to work on tickets where no booking reference was
+  // ever found, which is exactly when an agent most needs them. Giving each its
+  // own card also means a booking lookup in flight no longer blanks the member
+  // it already resolved.
   function buildCard(id, titleText, color) {
     const card = document.createElement('div');
     card.id = id;
@@ -585,9 +608,11 @@
     // card inside it did not, rebuild the whole thing. A half-built rail used to
     // be unrecoverable, and because checkTicketChange keys off the booking card
     // it re-entered loadTicket every tick — a silent request loop.
+    ensureStyles();
     const existing = document.getElementById('taRail');
     const intact = existing
       && document.getElementById('taBookingPanel')
+      && document.getElementById('taMemberPanel')
       && document.getElementById('taDupPanel');
     if (intact) return;
     if (existing) existing.remove();
@@ -605,28 +630,55 @@
     booking.controls.insertBefore(gear, booking.controls.firstChild);
     booking.body.innerHTML = `<div style="color:${THEME.subtle};font-size:13px;">Loading…</div>`;
 
-    const dups = buildCard('taDupPanel', 'Duplicates', '#b8860b');
+    const member = buildCard('taMemberPanel', 'TA Member', '#007bff');
+
+    const dups = buildCard('taDupPanel', 'Other tickets', '#b8860b');
     const refresh = document.createElement('button');
     refresh.textContent = '⟳';
-    refresh.title = 'Re-run duplicate search';
+    refresh.title = 'Re-run the search';
     refresh.style.cssText = 'background:none;border:none;font-size:13px;color:#bbb;cursor:pointer;margin-right:4px;';
     refresh.onclick = () => loadDuplicates(true);
     dups.controls.insertBefore(refresh, dups.controls.firstChild);
     dups.body.id = 'taDuplicates';
 
     rail.appendChild(booking.card);
+    rail.appendChild(member.card);
     rail.appendChild(dups.card);
     document.body.appendChild(rail);
     makeDraggable(rail, booking.header);
+    // A rail rebuilt mid-ticket (the self-heal path) gets its member card filled
+    // immediately; without this it would stay blank until the next render.
+    renderMemberPanel();
   }
 
   function panelBody() {
     return document.getElementById('taBookingPanelBody');
   }
 
+  function memberBody() {
+    return document.getElementById('taMemberPanelBody');
+  }
+
+  // The booking card can be showing a transient message while the member card
+  // still holds a member resolved for the previous ticket, so every booking
+  // render goes through here too — both cards are redrawn from the same state.
   function renderPanelMessage(html) {
     const body = panelBody();
     if (body) body.innerHTML = html;
+    renderMemberPanel();
+  }
+
+  // The booking card is either working or offering buttons — it does not narrate
+  // the steps in between, so every transient state is this one spinner.
+  function renderPanelLoading() {
+    renderPanelMessage(`<div style="padding:18px 0;text-align:center;">${spinnerHtml(20)}</div>`);
+  }
+
+  function renderMemberPanel() {
+    const body = memberBody();
+    if (!body) return;
+    body.innerHTML = '';
+    appendMemberSection(body, getDisplayUser());
   }
 
   // TA's AI-reconfirmation status chip. Kept byte-identical to the
@@ -645,6 +697,82 @@
     return `<span style="display:inline-block;padding:3px 10px;border-radius:10px;background:${c.bg};color:${c.fg};font-size:13px;font-weight:600;" title="${titleAttr}">${c.icon} ${r.title || 'AI Reconfirmation'}${dateSuffix}</span>`;
   }
 
+  // One colour rule for every TA status string the panel shows — booking status,
+  // reservation list, AI reconfirmation attempts.
+  function statusColor(status) {
+    const s = String(status || '').toLowerCase();
+    return s.includes('confirm') ? THEME.success
+         : s.includes('cancel')  ? '#6c757d'
+         : s.includes('fail')    ? THEME.danger : '#007bff';
+  }
+
+  function smallTag(text, bg, fg, title) {
+    return `<span title="${escapeHtml(title || '')}" style="display:inline-block;padding:1px 7px;border-radius:8px;background:${bg};color:${fg};font-size:11px;font-weight:600;">${escapeHtml(text)}</span>`;
+  }
+
+  // Refundability comes from TA's Refundable column, never from the policy
+  // sentence: that is in the supplier's language (French, Spanish, Japanese…).
+  // The date is the one stable part of it — when the penalty starts. Either a
+  // date or a small tag; hovering either shows the policy as the supplier wrote it.
+  function renderCxl(booking, details) {
+    const policy = (details && details.cancellationPolicy) || '';
+    const refundable = String(booking.refundable || '').trim().toLowerCase();
+    if (refundable === 'no') return smallTag('Non-refundable', '#f8d7da', '#721c24', policy);
+    if (details && details.cancellationDeadline) {
+      return `<span title="${escapeHtml(policy)}" style="border-bottom:1px dotted ${THEME.subtle};cursor:help;">${escapeHtml(details.cancellationDeadline)}</span>`;
+    }
+    if (refundable === 'yes') return smallTag('Refundable', '#e9ecef', '#495057', policy);
+    return null;
+  }
+
+  // Labelled the way TA's own AI Booking Reconfirmation popup labels them.
+  const AI_RECONF_FIELDS = [
+    ['at', 'Updated At'], ['pocName', 'POC Name'], ['pocDepartment', 'Department'],
+    ['hcn', 'HCN'], ['channel', 'Channel'], ['updatedBy', 'Updated By'],
+    ['pocContact', 'Contact'], ['remark', 'Remark'], ['reason', 'Reason'],
+  ];
+
+  function renderAiReconfEntries(entries) {
+    if (!entries.length) return `<div style="color:${THEME.subtle};font-size:11px;padding:4px 0;">No reconfirmation detail in TA.</div>`;
+    return entries.map((e) => {
+      const label = e.status === 'sent_zeal' ? 'Initiated'
+        : String(e.status || '—').replace(/_/g, ' ').toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+      const lines = AI_RECONF_FIELDS.filter(([k]) => e[k]).map(([k, l]) =>
+        `<tr><th style="padding:1px 6px 1px 0;text-align:left;color:${THEME.muted};font-weight:500;white-space:nowrap;vertical-align:top;">${l}</th>`
+        + `<td style="padding:1px 0;color:${THEME.text};word-break:break-word;">${escapeHtml(e[k])}</td></tr>`).join('');
+      return `<div style="border:1px solid ${THEME.border};border-radius:5px;padding:6px 8px;margin-top:6px;font-size:11px;">
+        <div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:${lines ? '3px' : '0'};">
+          <span style="font-weight:600;color:${statusColor(e.status)};">${escapeHtml(label)}</span>
+          ${e.emailSent ? `<span style="color:${THEME.muted};" title="Email sent">✉ sent</span>` : ''}
+        </div>
+        ${lines ? `<table style="border-collapse:collapse;">${lines}</table>` : ''}
+      </div>`;
+    }).join('');
+  }
+
+  // TA admin shows this in a popup when its AI Reconfirmation button is clicked;
+  // here the badge toggles the same detail open under the booking table.
+  function wireAiReconfirmation(bookingId) {
+    const btn = document.getElementById('taAiReconfBtn');
+    const box = document.getElementById('taAiReconfDetail');
+    if (!btn || !box || !bookingId) return;
+    btn.onclick = async () => {
+      if (box.style.display !== 'none') { box.style.display = 'none'; return; }
+      box.style.display = 'block';
+      if (aiReconfCache[bookingId]) { box.innerHTML = renderAiReconfEntries(aiReconfCache[bookingId]); return; }
+      box.innerHTML = `<div style="padding:8px 0;text-align:center;">${spinnerHtml(16)}</div>`;
+      let res;
+      try { res = await api.aiReconfirmation(bookingId); } catch (err) { res = { ok: false, data: { error: err.message } }; }
+      if (!box.isConnected) return;   // panel re-rendered while this was in flight
+      if (!res.ok) {
+        box.innerHTML = `<div style="color:${THEME.subtle};font-size:11px;padding:4px 0;">Could not load reconfirmation detail${res.data && res.data.error ? ': ' + escapeHtml(res.data.error) : ''}.</div>`;
+        return;
+      }
+      aiReconfCache[bookingId] = (res.data && res.data.entries) || [];
+      box.innerHTML = renderAiReconfEntries(aiReconfCache[bookingId]);
+    };
+  }
+
   function daysUntilCheckIn(checkIn) {
     if (!checkIn) return null;
     const months = { january: 0, february: 1, march: 2, april: 3, may: 4, june: 5, july: 6, august: 7, september: 8, october: 9, november: 10, december: 11 };
@@ -656,6 +784,14 @@
     now.setHours(0, 0, 0, 0);
     const ci = new Date(parseInt(m[3], 10), mi, parseInt(m[2], 10));
     return Math.round((ci - now) / 86400000);
+  }
+
+  // Why a lookup failed is worth keeping but not worth showing: the card offers
+  // the two routes forward instead. The reference is kept because the Change row
+  // prefills from it — a stale link is exactly the case an agent re-fetches.
+  function noteFailure(text, bookingId) {
+    console.warn('[ta] ' + text);
+    panelNotice = { text, bookingId: bookingId || null };
   }
 
   function getDisplayUser() {
@@ -678,23 +814,32 @@
       const isFlight = productType.includes('flight');
       const daysUntil = daysUntilCheckIn(booking.checkIn);
       const txt = (v) => escapeHtml(v || '—');
+      // The parser's stripHtml turns an empty cell into '—'.
+      const hasValue = (v) => !!v && v !== '—';
+      const cxl = renderCxl(booking, details);
 
       const rows = [
         ['Booking ID', txt(booking.internalBookingId)],
         ['Supplier ID', txt(booking.supplierId)],
         ['Type', txt(booking.productType)],
+        hasValue(booking.bookingStatus)
+          ? ['Status', `<span style="color:${statusColor(booking.bookingStatus)};font-weight:600;">${escapeHtml(booking.bookingStatus)}</span>`] : null,
         ['Supplier', txt(cleanSupplierName(booking.supplierName))],
         isHotel  ? ['Hotel',   txt(details && details.hotelName)] : null,
+        isHotel && details && details.hotelPhone ? ['Hotel phone', escapeHtml(details.hotelPhone)] : null,
         isFlight ? ['Airline', txt(details && details.departAirline)] : null,
         ['Guest', txt(booking.guestName)],
         ['Check-In', txt(booking.checkIn)],
         ['Check-Out', txt(booking.checkOut)],
         daysUntil !== null ? ['Days until', `${daysUntil} days`] : null,
+        cxl ? ['CXL', cxl] : null,
         booking.mwrRoomType ? ['Room Type', escapeHtml(booking.mwrRoomType)] : null,
         details && details.bedTypes ? ['Bed Types', escapeHtml(details.bedTypes)] : null,
         details && details.arrivalTime ? ['Arrival time', escapeHtml(details.arrivalTime)] : null,
         details && details.requests ? ['Requests', `<span style="color:#5d4037;">${escapeHtml(details.requests)}</span>`] : null,
-        booking.aiReconfirmation ? ['AI Reconfirm', renderAiReconfirmBadge(booking.aiReconfirmation)] : null,
+        booking.aiReconfirmation
+          ? ['AI Reconfirm', `<button id="taAiReconfBtn" title="Show the reconfirmation detail from TA" style="background:none;border:none;padding:0;cursor:pointer;">${renderAiReconfirmBadge(booking.aiReconfirmation)}</button>`]
+          : null,
       ].filter(Boolean);
 
       const tableHtml = rows.map(([label, valHtml]) =>
@@ -711,13 +856,14 @@
 
       body.innerHTML = `
         <table style="width:100%;border-collapse:collapse;">${tableHtml}</table>
+        <div id="taAiReconfDetail" style="display:none;"></div>
         <div style="display:flex;gap:6px;margin-top:10px;">
           <button id="taPostNote" style="flex:1;padding:7px 6px;border:1px solid ${THEME.success};border-radius:5px;background:#fff;color:${THEME.success};font-size:12px;font-weight:600;cursor:pointer;">Post Note</button>
-          <button id="taViewNote" style="flex:1;padding:7px 6px;border:1px solid #d3d8de;border-radius:5px;background:#fff;color:${THEME.text};font-size:12px;cursor:pointer;">View Note</button>
+          <button id="taSupplierEmailBtn" style="flex:1;padding:7px 6px;border:1px solid ${THEME.info};border-radius:5px;background:#fff;color:${THEME.info};font-size:12px;font-weight:600;cursor:pointer;">✉ Email supplier</button>
         </div>
         <div style="display:flex;gap:6px;margin-top:6px;">
-          <button id="taSupplierEmailBtn" style="flex:1;padding:7px 6px;border:1px solid ${THEME.info};border-radius:5px;background:#fff;color:${THEME.info};font-size:12px;font-weight:600;cursor:pointer;">✉ Supplier</button>
-          <button id="taChangeBooking" style="flex:1;padding:7px 6px;border:1px solid #d3d8de;border-radius:5px;background:#fff;color:${THEME.text};font-size:12px;cursor:pointer;">Change</button>
+          <button id="taViewNote" style="flex:1;padding:7px 6px;border:1px solid #d3d8de;border-radius:5px;background:#fff;color:${THEME.text};font-size:12px;cursor:pointer;">View Note</button>
+          <button id="taChangeBooking" style="flex:1;padding:7px 6px;border:1px solid #d3d8de;border-radius:5px;background:#fff;color:${THEME.text};font-size:12px;cursor:pointer;">🔍 Change</button>
         </div>
         <div id="taChangeRow" style="display:none;gap:6px;margin-top:8px;">
           <input id="taChangeInput" type="text" placeholder="Booking ID…" style="flex:1;min-width:0;padding:6px 9px;border:1px solid #d3d8de;border-radius:4px;font-size:13px;" />
@@ -725,12 +871,9 @@
         </div>
         <div style="margin-top:8px;padding-top:8px;border-top:1px dashed ${THEME.border};">
           <div style="display:flex;gap:5px;">
-            <select id="taIssueSel" style="flex:1;min-width:0;padding:6px 8px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;background:#fff;color:${THEME.text};">
-              ${SUBJECT_ISSUES.map((o) => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join('')}
-            </select>
+            <input id="taIssueReason" type="text" placeholder="Reason…" style="flex:1;min-width:0;padding:6px 8px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;color:${THEME.text};" />
             <button id="taRenameBtn" style="flex:0 0 auto;padding:6px 9px;border:1px solid ${THEME.primary};border-radius:4px;background:#fff;color:${THEME.primary};font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;">✏️ Rename</button>
           </div>
-          <input id="taIssueOther" type="text" placeholder="Custom issue…" style="display:none;width:100%;box-sizing:border-box;margin-top:5px;padding:6px 8px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;" />
           <div id="taRenamePreview" style="font-size:10px;color:${THEME.muted};margin-top:4px;word-break:break-word;"></div>
         </div>
         ${openBookingHtml}
@@ -741,61 +884,53 @@
       if (supBtn) supBtn.addEventListener('click', onSupplierEmail);
       wireChangeBooking();
       wireRenameSubject(booking);
+      wireAiReconfirmation(booking.internalBookingId);
     } else {
-      // A failed lookup is a starting point, not a dead end: the agent still
-      // needs to find the booking by hand or work from the member instead.
-      const notice = panelNotice
-        ? `<div style="background:#fff3cd;border:1px solid #ffe08a;border-radius:5px;padding:7px 9px;color:#856404;font-size:12px;line-height:1.5;">${escapeHtml(panelNotice.text)}</div>`
-        : `<div style="color:${THEME.subtle};font-size:13px;">No booking reference found in this ticket.</div>`;
-      body.innerHTML = `${notice}
-        <div style="display:flex;gap:6px;margin-top:10px;">
-          <button id="taChangeBooking" style="flex:1;padding:7px 6px;border:1px solid ${THEME.primary};border-radius:5px;background:#fff;color:${THEME.primary};font-size:12px;font-weight:600;cursor:pointer;">🔍 Fetch booking</button>
-          <button id="taFetchUser" style="flex:1;padding:7px 6px;border:1px solid #007bff;border-radius:5px;background:#fff;color:#007bff;font-size:12px;font-weight:600;cursor:pointer;">👤 Fetch user</button>
-        </div>
-        <div id="taChangeRow" style="display:none;gap:6px;margin-top:8px;">
-          <input id="taChangeInput" type="text" placeholder="Booking ID…" style="flex:1;min-width:0;padding:6px 9px;border:1px solid #d3d8de;border-radius:4px;font-size:13px;" />
-          <button id="taChangeFetch" style="flex:0 0 auto;padding:6px 10px;border:1px solid #d3d8de;border-radius:4px;background:#fff;cursor:pointer;font-size:12px;">Fetch</button>
+      // A failed lookup is a starting point, not a dead end: the agent can still
+      // look the booking up by hand, and the Member card has already gone looking
+      // for the ticket contact on its own. The search field IS the empty state —
+      // there is nothing to reveal behind a button when the card holds nothing
+      // else. Why the lookup came up empty is console detail (see noteFailure),
+      // not something to read on every ticket that simply has no booking.
+      body.innerHTML = `
+        <div style="display:flex;gap:6px;">
+          <input id="taChangeInput" type="text" placeholder="Booking ID…" style="flex:1;min-width:0;padding:7px 9px;border:1px solid #d3d8de;border-radius:4px;font-size:13px;" />
+          <button id="taChangeFetch" style="flex:0 0 auto;padding:7px 11px;border:none;border-radius:4px;background:${THEME.primary};color:#fff;font-size:13px;cursor:pointer;">🔍</button>
         </div>`;
       wireChangeBooking();
-      document.getElementById('taFetchUser').addEventListener('click', onFetchUser);
     }
 
-    appendMemberSection(body, getDisplayUser());
+    renderMemberPanel();
   }
 
-  // Rebuilds the subject as "bookingId / supplierId / Issue" — the Freshdesk
+  // Rebuilds the subject as "bookingId / supplierId / reason" — the Freshdesk
   // convention, which the duplicate search still relies on to match by reference.
-  const SUBJECT_ISSUES = ['Reconfirmation', 'Cancellation', 'Modification', 'Complaint', 'Question',
-                          'GuaranteeClaim', 'InfoRequest', 'Voucher', 'Info', 'Other'];
-
+  // Only the two references are structural; the reason is optional free text,
+  // because the preset list never covered what agents actually needed to write
+  // and a rename to the bare references is a useful rename on its own.
   function wireRenameSubject(booking) {
-    const sel = document.getElementById('taIssueSel');
-    const other = document.getElementById('taIssueOther');
+    const reason = document.getElementById('taIssueReason');
     const btn = document.getElementById('taRenameBtn');
     const preview = document.getElementById('taRenamePreview');
-    if (!sel || !other || !btn || !preview) return;
+    if (!reason || !btn || !preview) return;
 
-    const currentIssue = () => (sel.value === 'Other' ? other.value.trim() : sel.value);
     const buildSubject = () =>
-      [booking.internalBookingId, booking.supplierId, currentIssue()].filter(Boolean).join(' / ');
+      [booking.internalBookingId, booking.supplierId, reason.value.trim()].filter(Boolean).join(' / ');
 
     const sync = () => {
-      other.style.display = sel.value === 'Other' ? '' : 'none';
       const noBooking = !booking.internalBookingId;
-      const needsOther = sel.value === 'Other' && !other.value.trim();
-      btn.disabled = noBooking || needsOther;
+      btn.disabled = noBooking;
       btn.style.opacity = btn.disabled ? '0.5' : '1';
       btn.style.cursor = btn.disabled ? 'not-allowed' : 'pointer';
       preview.textContent = noBooking ? '⚠️ No booking ID — rename disabled' : '→ ' + buildSubject();
     };
-    sel.onchange = sync;
-    other.oninput = sync;
+    reason.oninput = sync;
     sync();
 
     btn.onclick = async () => {
       if (btn.disabled) return;
       const subject = buildSubject();
-      await withButtonLoading(btn, '⏳', async () => {
+      await withButtonLoading(btn, null, async () => {
         try {
           // classification 'Reservations' is Zoho's counterpart to the ticket
           // type Freshdesk stamped on rename.
@@ -810,22 +945,27 @@
     };
   }
 
+  // Wires the booking search in both of its shapes: hidden behind 🔍 Change when
+  // a booking is already on screen, and standing on its own as the whole empty
+  // state, where there is no toggle to wire.
   function wireChangeBooking() {
     const toggle = document.getElementById('taChangeBooking');
     const row = document.getElementById('taChangeRow');
     const input = document.getElementById('taChangeInput');
     const fetchBtn = document.getElementById('taChangeFetch');
-    if (!toggle || !row || !input || !fetchBtn) return;
+    if (!input || !fetchBtn) return;
     input.value = currentBookingId || (panelNotice && panelNotice.bookingId) || '';
-    toggle.addEventListener('click', () => {
-      const open = row.style.display !== 'none';
-      row.style.display = open ? 'none' : 'flex';
-      if (!open) input.focus();
-    });
+    if (toggle && row) {
+      toggle.addEventListener('click', () => {
+        const open = row.style.display !== 'none';
+        row.style.display = open ? 'none' : 'flex';
+        if (!open) input.focus();
+      });
+    }
     const doFetch = async () => {
       const id = input.value.trim();
       if (!id) return;
-      await withButtonLoading(fetchBtn, '…', async () => {
+      await withButtonLoading(fetchBtn, null, async () => {
         const res = await api.booking(id);
         if (!res.ok || !res.data.success) {
           showToast('Booking not found: ' + (res.data.error || id), 'error');
@@ -853,34 +993,15 @@
     const query = meta.email || meta.contactName;
     if (!query) return false;
     pendingMemberQuery = query;
-    pendingMemberAuto = true;
     return true;
   }
 
-  // Fetch user — the second route forward when there is no booking. Defaults to
-  // the ticket's own contact address, which is almost always the member, and
-  // hands the query to the Member section's existing search rather than building
-  // a second results UI.
-  function onFetchUser(e) {
-    const fromTicket = (currentTicketMeta && currentTicketMeta.email) || '';
-    const query = fromTicket
-      || window.prompt('Find TA member by email or name:', '');
-    if (!query) return;
-    pendingMemberQuery = query;
-    pendingMemberAuto = false;
-    renderBookingPanel();
-    if (e && e.currentTarget) e.currentTarget.blur();
-  }
-
   // ===== MEMBER SECTION (ported from TA_Zoho_beta/app/widget.js) =====
+  // The card header supplies the title and the separation, so the section
+  // itself is bare — it is the whole body of the TA Member card.
   function appendMemberSection(container, user) {
     const sec = document.createElement('div');
-    sec.style.cssText = `margin-top:14px;padding-top:12px;border-top:1px solid ${THEME.border};`;
-
-    const hdr = document.createElement('div');
-    hdr.style.cssText = `font-weight:600;font-size:11px;color:${THEME.muted};margin-bottom:8px;text-transform:uppercase;letter-spacing:.04em;`;
-    hdr.textContent = 'Member';
-    sec.appendChild(hdr);
+    let emptyMsg = null;   // set in the no-member branch; hidden while a quiet lookup runs
 
     if (user) {
       // Only PRIMARY members get customer-login / view URLs — secondaries use an
@@ -976,10 +1097,7 @@
       const renderReservationsList = (reservations) => {
         if (!reservations || !reservations.length) return `<div style="color:${THEME.muted};font-size:12px;">No reservations found.</div>`;
         return reservations.map((r) => {
-          const s = (r.status || '').toLowerCase();
-          const sc = s.includes('confirm') ? THEME.success
-                   : s.includes('cancel')  ? '#6c757d'
-                   : s.includes('fail')    ? THEME.danger : '#007bff';
+          const sc = statusColor(r.status);
           return `<div data-bookingid="${escapeHtml(r.bookingId)}" style="padding:6px 8px;border:1px solid ${THEME.border};border-radius:4px;margin-bottom:5px;cursor:pointer;font-size:12px;background:#fff;">
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <span><strong>#${escapeHtml(r.bookingId)}</strong> <span style="color:#666;font-size:11px;">${escapeHtml(r.type || '')}</span></span>
@@ -1038,7 +1156,7 @@
       resTab.onclick = showReservationsTab;
       showProfileTab();
     } else {
-      const emptyMsg = document.createElement('div');
+      emptyMsg = document.createElement('div');
       emptyMsg.style.cssText = `color:${THEME.subtle};font-size:12px;margin-bottom:8px;`;
       emptyMsg.textContent = 'No member data — search below.';
       sec.appendChild(emptyMsg);
@@ -1057,12 +1175,13 @@
     const findResults = document.createElement('div');
     findResults.style.cssText = 'margin-top:6px;font-size:12px;';
 
-    const selectMember = (u, viaAuto) => {
+    const selectMember = (u, viaAuto, query) => {
       const primary = !u.type || u.type === 'primary';
+      const q = (query != null ? query : findInput.value).trim();
       // 'email' only when an automatic lookup matched on an address; a name-based
       // auto-match is the weak case that must not trigger write-back.
       panelUserSource = viaAuto
-        ? (/^[^@\s]+@[^@\s]+$/.test(findInput.value.trim()) ? 'email' : 'name')
+        ? (/^[^@\s]+@[^@\s]+$/.test(q) ? 'email' : 'name')
         : 'manual';
       panelUserOverride = primary
         ? Object.assign({}, u, { profileLink: `${TA_BASE}/admin/account/viewCustomer/${u.id}` })
@@ -1087,40 +1206,68 @@
       }
     };
 
-    const doFind = async (auto) => {
+    const doFind = async () => {
       const q = findInput.value.trim();
       if (!q) return;
-      await withButtonLoading(findBtn, '⏳', async () => {
+      await withButtonLoading(findBtn, null, async () => {
         const res = await api.findUser(q);
         findResults.innerHTML = '';
         if (!res.ok) { findResults.textContent = 'Search failed: ' + (res.data.error || ''); return; }
         const results = res.data.results || [];
-        if (!results.length) {
-          findResults.textContent = auto ? 'No TA member matches the ticket contact.' : 'No results.';
-          return;
-        }
-        // A single hit on an automatic lookup is unambiguous, so take it. Several
-        // hits stay a choice — guessing which traveller is the right one is
-        // exactly the judgement an agent should make.
-        if (auto && results.length === 1) { selectMember(results[0], true); return; }
-        results.slice(0, 5).forEach((u) => {
-          const item = document.createElement('div');
-          item.style.cssText = 'padding:5px 0;border-bottom:1px solid #f0f0f0;display:flex;align-items:center;justify-content:space-between;gap:8px;';
-          const lbl = document.createElement('span');
-          lbl.style.cssText = `color:${THEME.text};font-size:12px;`;
-          lbl.textContent = `${u.name || ''}${u.email ? ' — ' + u.email : ''}`;
-          const pickBtn = document.createElement('button');
-          pickBtn.textContent = 'Select';
-          pickBtn.style.cssText = `flex:0 0 auto;padding:3px 8px;border:1px solid ${THEME.primary};border-radius:3px;background:#fff;color:${THEME.primary};font-size:11px;cursor:pointer;`;
-          pickBtn.onclick = () => selectMember(u, false);
-          item.appendChild(lbl);
-          item.appendChild(pickBtn);
-          findResults.appendChild(item);
-        });
+        if (!results.length) { findResults.textContent = 'No results.'; return; }
+        renderResults(results);
       });
     };
-    findBtn.addEventListener('click', () => doFind(false));
-    findInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') doFind(false); });
+
+    const renderResults = (results) => {
+      findResults.innerHTML = '';
+      results.slice(0, 5).forEach((u) => {
+        const item = document.createElement('div');
+        item.style.cssText = 'padding:5px 0;border-bottom:1px solid #f0f0f0;display:flex;align-items:center;justify-content:space-between;gap:8px;';
+        const lbl = document.createElement('span');
+        lbl.style.cssText = `color:${THEME.text};font-size:12px;`;
+        lbl.textContent = `${u.name || ''}${u.email ? ' — ' + u.email : ''}`;
+        const pickBtn = document.createElement('button');
+        pickBtn.textContent = 'Select';
+        pickBtn.style.cssText = `flex:0 0 auto;padding:3px 8px;border:1px solid ${THEME.primary};border-radius:3px;background:#fff;color:${THEME.primary};font-size:11px;cursor:pointer;`;
+        pickBtn.onclick = () => selectMember(u, false);
+        item.appendChild(lbl);
+        item.appendChild(pickBtn);
+        findResults.appendChild(item);
+      });
+    };
+
+    // The fallback lookup off the ticket contact runs without narrating itself:
+    // no address in the search box, no "no match for the ticket contact" line —
+    // just a spinner, and then either the member, a short list to choose from, or
+    // the same empty state the agent would have seen anyway. Which address we
+    // guessed is not a fact worth putting on screen.
+    const runQuietSearch = async (q) => {
+      const box = document.createElement('div');
+      box.style.cssText = 'padding:12px 0;text-align:center;';
+      box.innerHTML = spinnerHtml(18);
+      if (emptyMsg) emptyMsg.style.display = 'none';
+      sec.insertBefore(box, findToggle);
+
+      let res = null;
+      try { res = await api.findUser(q); } catch (err) { console.warn('[ta] member auto-lookup failed: ' + err.message); }
+      box.remove();
+      if (!res || !res.ok) {
+        if (res) console.warn('[ta] member auto-lookup failed: ' + ((res.data && res.data.error) || res.status));
+        if (emptyMsg) emptyMsg.style.display = '';
+        return;
+      }
+      const results = (res.data && res.data.results) || [];
+      if (results.length === 1) { selectMember(results[0], true, q); return; }   // re-renders the card
+      if (!results.length) { if (emptyMsg) emptyMsg.style.display = ''; return; }
+      renderResults(results);
+      const hint = document.createElement('div');
+      hint.style.cssText = `color:${THEME.subtle};font-size:11px;margin-bottom:4px;`;
+      hint.textContent = 'Possible matches:';
+      findResults.insertBefore(hint, findResults.firstChild);
+    };
+    findBtn.addEventListener('click', () => doFind());
+    findInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') doFind(); });
     findRow.appendChild(findInput);
     findRow.appendChild(findBtn);
 
@@ -1138,15 +1285,12 @@
 
     container.appendChild(sec);
 
-    // Seeded by "Fetch user": open the search, prefill it and run it once.
+    // The only seed is the automatic one off the ticket contact; an agent who
+    // wants to search types it into the box themselves.
     if (pendingMemberQuery) {
       const q = pendingMemberQuery;
-      const auto = pendingMemberAuto;
       pendingMemberQuery = null;
-      pendingMemberAuto = false;
-      findRow.style.display = 'flex';
-      findInput.value = q;
-      doFind(auto);
+      runQuietSearch(q);
     }
   }
 
@@ -1402,7 +1546,7 @@
         <div style="color:#666;font-size:10px;margin:2px 0 0;">${subj}</div>
         <div>${matchChip(r)}</div>
         <div style="display:flex;gap:4px;margin-top:5px;">
-          <button data-taact="in" data-taid="${escapeHtml(r.id)}" style="padding:2px 7px;border:1px solid #fd7e14;border-radius:4px;background:#fff;color:#fd7e14;font-size:10px;cursor:pointer;font-weight:600;">📥 Merge in</button>
+          <button data-taact="in" data-taid="${escapeHtml(r.id)}" style="padding:2px 7px;border:1px solid #fd7e14;border-radius:4px;background:#fff;color:#fd7e14;font-size:10px;cursor:pointer;font-weight:600;">View</button>
           <button data-taact="out" data-taid="${escapeHtml(r.id)}" style="padding:2px 7px;border:1px solid #6c757d;border-radius:4px;background:#fff;color:#6c757d;font-size:10px;cursor:pointer;font-weight:600;">📤 Merge out</button>
         </div>
       </div>`;
@@ -1413,7 +1557,7 @@
 
     host.innerHTML = `
       <div style="font-weight:600;font-size:11px;color:${rows.length ? '#b8860b' : THEME.muted};margin-bottom:6px;">
-        ${rows.length ? '⚠ ' + rows.length + ' possible duplicate' + (rows.length === 1 ? '' : 's') : 'No duplicates found'}
+        ${rows.length ? '⚠ ' + rows.length + ' other ticket' + (rows.length === 1 ? '' : 's') : 'No other open tickets found.'}
       </div>
       ${searched ? `<div style="color:${THEME.subtle};font-size:9px;margin-bottom:7px;">searched: ${escapeHtml(searched)}</div>` : ''}
       ${items}
@@ -1499,13 +1643,10 @@
   // contact, so replies and history land on the wrong record. Once TA identifies
   // the real member we point the ticket at that person's contact, creating it if
   // Zoho has never seen them.
-  //
-  // Contact NAMES are deliberately never written. They are cosmetic and may have
-  // been curated by a human.
   async function findOrCreateContact(user, email) {
     const found = await zdGet(`/contacts/search?email=${encodeURIComponent(email)}`);
     const hit = ((found && found.data) || [])[0];
-    if (hit && hit.id) return { id: hit.id, created: false };
+    if (hit && hit.id) return { id: hit.id, created: false, contact: hit };
 
     // lastName is the only mandatory field on creation.
     const { first, last } = splitMemberName(user);
@@ -1515,7 +1656,41 @@
       email,
     });
     if (!created || !created.id) throw new Error('contact creation returned no id');
-    return { id: created.id, created: true };
+    return { id: created.id, created: true, contact: created };
+  }
+
+  // Names WERE deliberately never written, on the grounds that they are cosmetic
+  // and may have been curated by a human. That held while the sync only ever
+  // repointed a ticket at an existing contact. It stops holding once the contact
+  // carrying the conversation is the one we just inserted: a placeholder record
+  // is named after the mailbox it was relayed through, so the agent replying to
+  // "member@traveladvantage.com" has no idea who they are writing to.
+  //
+  // So the name is written, and ONLY onto the contact this sync inserted or
+  // linked for this ticket. No other record is touched, and a contact that
+  // already carries the member's name is left alone rather than rewritten with
+  // an identical value.
+  async function syncContactName(contactId, contact, user) {
+    const { first, last } = splitMemberName(user);
+    if (!first && !last) return null;
+
+    const patch = {};
+    const current = contact || {};
+    // lastName is mandatory on a contact, so never blank it: fall back the same
+    // way creation does.
+    const nextLast = last || first;
+    if (nextLast && nextLast !== (current.lastName || '')) patch.lastName = nextLast;
+    if (last && first && first !== (current.firstName || '')) patch.firstName = first;
+    if (!Object.keys(patch).length) return null;
+
+    try {
+      await zdPatch(`/contacts/${contactId}`, patch);
+      return [first, last].filter(Boolean).join(' ');
+    } catch (err) {
+      // A name is cosmetic next to the address — never fail the repoint over it.
+      console.warn('[ta] contact name update failed:', err.message);
+      return null;
+    }
   }
 
   async function syncTicketContact(user, silent) {
@@ -1528,24 +1703,59 @@
 
     const changed = [];
     try {
-      const { id: contactId, created } = await findOrCreateContact(user, memberEmail);
+      const { id: contactId, created, contact } = await findOrCreateContact(user, memberEmail);
+      const staleEmail = String(meta.ticketEmail || '');
       const patch = {};
       if (contactId && String(contactId) !== String(meta.contactId)) patch.contactId = contactId;
-      if (memberEmail.toLowerCase() !== String(meta.ticketEmail || '').toLowerCase()) patch.email = memberEmail;
+      if (memberEmail.toLowerCase() !== staleEmail.toLowerCase()) patch.email = memberEmail;
+
+      // The name goes on whether or not the ticket itself needs repointing — a
+      // ticket already aimed at the right contact can still be aimed at a record
+      // named after the mailbox the mail was relayed through. A contact we just
+      // created already carries the member's name, so it is skipped.
+      const renamed = created ? null : await syncContactName(contactId, contact, user);
+      if (renamed) changed.push('contact named → ' + renamed);
 
       if (!Object.keys(patch).length) {
-        if (!silent) showToast('Ticket already points at this member.', 'info');
+        if (changed.length) showToast('Ticket updated: ' + changed.join(' · '), 'success');
+        else if (!silent) showToast('Ticket already points at this member.', 'info');
         return changed;
       }
 
       await zdPatch(`/tickets/${currentTicketId}`, patch);
+
+      // Confirm the write rather than trusting a 200. `email` is the address the
+      // native reply composer addresses, so a PATCH that silently did not stick
+      // would send a customer's reply to the old recipient with nothing on
+      // screen to say so. Verified persisting live on 2026-09-16 — this guards a
+      // regression, it is not a known fault.
+      let live = null;
+      try {
+        live = await zdGet(`/tickets/${currentTicketId}`);
+      } catch (e) {
+        console.warn('[ta] could not verify the ticket write:', e.message);
+      }
+      if (live && patch.email && String(live.email || '').toLowerCase() !== patch.email.toLowerCase()) {
+        console.error('[ta] ticket email PATCH did not persist:', { wanted: patch.email, got: live.email });
+        showToast('Zoho did not keep the reply-to address (still ' + (live.email || 'empty')
+          + '). Set it by hand before replying.', 'error');
+        return changed;
+      }
+
       if (patch.contactId) {
         meta.contactId = patch.contactId;
         changed.push(created ? 'contact created + linked' : 'contact → the member');
       }
-      if (patch.email) { meta.ticketEmail = patch.email; changed.push('reply-to → ' + patch.email); }
+      if (patch.email) {
+        meta.ticketEmail = patch.email;
+        changed.push('reply-to → ' + patch.email);
+        // Desk read ticket.email when the page loaded and does not read it again,
+        // so a composer opened in this page session still addresses the old
+        // recipient. Hand that repair to the composer watcher.
+        queueRecipientFix(staleEmail, patch.email);
+      }
 
-      showToast('Ticket updated: ' + changed.join(' · ') + ' (reload to see it in Desk)', 'success');
+      showToast('Ticket updated: ' + changed.join(' · '), 'success');
       return changed;
     } catch (err) {
       showToast('Could not update the ticket contact: ' + err.message, 'error');
@@ -1596,7 +1806,7 @@
     const loginLine = user.loginLink ? `<div><strong>Login:</strong> <a href="${user.loginLink}" target="_blank">Login as User</a></div>` : '';
     const profileLine = user.profileLink ? `<div><strong>Profile:</strong> <a href="${user.profileLink}" target="_blank">Open Full Profile</a></div>` : '';
     const noteHtml = `<div style="font-family:system-ui,sans-serif;font-size:13px;line-height:1.8;"><h4 style="margin:0 0 8px;font-size:14px;">👤 Member Details</h4>${lines}${loginLine}${profileLine}</div>`;
-    await withButtonLoading(btn, '⏳', async () => {
+    await withButtonLoading(btn, null, async () => {
       try {
         await postComment(currentTicketId, noteHtml);
         showToast('Member note posted.', 'success');
@@ -1768,7 +1978,7 @@
       return;
     }
 
-    await withButtonLoading(btn, '⏳', async () => {
+    await withButtonLoading(btn, null, async () => {
       // extractChatLines also trims a chat's "Visitor's Info" metadata table; on
       // an ordinary email or note there is no marker and it simply returns the
       // lines.
@@ -2130,13 +2340,23 @@
       booking && booking.mwrRoomType ? escapeHtml(booking.mwrRoomType) : null,
     ].filter(Boolean).join('<br>');
 
+    // Fixed block — the only variable in it is who is signing. Numbers and
+    // addresses are the ones support actually publishes; do not regenerate them
+    // from anything TA returns.
     const sig = [
-      'Sincerely,', escapeHtml(agentName || 'Travel Advantage Support'), 'Travel Advantage Support',
-      '--------------------------------', 'member@traveladvantage.com',
-      'Belgium: +32 71-96-32-66', 'Colombia: +571 514-1218', 'France: +33 27-68-63-387',
-      'Germany: +49 911 96 959 007', 'Italy: +39 02-94-755-846', 'Peru: +511 707-3968',
-      'Portugal: +35 13-0880-2148', 'Spain: +34 95-156-81-76', 'USA: +1 857 763 2085',
-      '<a href="https://www.traveladvantage.com/">https://www.traveladvantage.com/</a>',
+      'Sincerely,',
+      escapeHtml(agentName || 'Travel Advantage Support'),
+      'Travel Advantage Support',
+      '--------------------------------',
+      '',
+      'USA: +1 877 651 4562',
+      'France: +33 1 85 14 94 04',
+      'Belgium: +32 71 96 22 65',
+      'Portugal: +351 21 060 9677',
+      '',
+      'member@traveladvantage.com',
+      '<a href="https://www.traveladvantage.com/">www.traveladvantage.com</a>',
+      '—',
     ].join('<br>');
 
     return `<p>Hello dear ${escapeHtml(supplierName)} team,</p>`
@@ -2202,10 +2422,6 @@
       <label style="display:block;font-size:11px;color:${THEME.muted};margin-bottom:3px;">To</label>
       <input id="taSupTo" type="text" value="${escapeHtml(to)}" placeholder="supplier@example.com"
         style="width:100%;box-sizing:border-box;padding:7px 10px;border:1px solid ${to ? '#d3d8de' : THEME.danger};border-radius:4px;font-size:13px;margin-bottom:10px;" />
-      <label style="display:block;font-size:11px;color:${THEME.muted};margin-bottom:3px;">CC <span style="color:${THEME.subtle};">(check the note above — some suppliers require it)</span></label>
-      <input id="taSupCc" type="text" value="" placeholder="optional"
-        style="width:100%;box-sizing:border-box;padding:7px 10px;border:1px solid #d3d8de;border-radius:4px;font-size:13px;margin-bottom:10px;" />
-      <div style="font-size:11px;color:${THEME.subtle};margin-bottom:10px;">Subject is set by Zoho from the ticket — sendReply rejects a custom one. Suppliers needing an exact subject format (goglobal, w2m, priceline) need the ticket subject renamed first.</div>
       <label style="display:block;font-size:11px;color:${THEME.muted};margin-bottom:3px;">
         Body — signing as ${escapeHtml(agentName)}
         <button id="taSupRename" style="background:none;border:none;color:${THEME.primary};font-size:11px;cursor:pointer;text-decoration:underline;">change</button>
@@ -2232,14 +2448,13 @@
     const sendBtn = document.getElementById('taSupSend');
     sendBtn.onclick = async () => {
       const to = document.getElementById('taSupTo').value.trim();
-      const cc = document.getElementById('taSupCc').value.trim();
       const content = document.getElementById('taSupBody').innerHTML;
       if (!to) { showToast('Enter a recipient address.', 'error'); return; }
       if (content.includes(SUPPLIER_PLACEHOLDER)) {
         showToast('Replace the "[your message here]" placeholder first.', 'error');
         return;
       }
-      if (!window.confirm(`Send this email to ${to}${cc ? ' (cc ' + cc + ')' : ''}?`)) return;
+      if (!window.confirm(`Send this email to ${to}?`)) return;
 
       await withButtonLoading(sendBtn, 'Sending…', async () => {
         try {
@@ -2255,7 +2470,6 @@
             fromEmailAddress,
             to,
           };
-          if (cc) payload.cc = cc;   // comma-separated string; an array is rejected
           await zdPost(`/tickets/${currentTicketId}/sendReply`, payload);
           showToast('Supplier email sent.', 'success');
           document.getElementById('taSupplierEmail').remove();
@@ -2293,6 +2507,7 @@
     currentChatThreadId = null;
     panelUserSource = null;
     syncedForTicket = null;
+    pendingRecipientFix = null;
     injectPanels();
 
     const cached = ticketBookingCache[ticketId];
@@ -2301,7 +2516,7 @@
       currentBookingId = cached && cached.booking ? cached.booking.internalBookingId : null;
       renderBookingPanel();
     } else {
-      renderPanelMessage(`<div style="color:${THEME.subtle};font-size:13px;">Reading ticket…</div>`);
+      renderPanelLoading();
     }
 
     // The ticket read serves both halves, so it happens before either. It needs
@@ -2325,7 +2540,7 @@
     } catch (err) {
       console.error('[ta] ticket read failed:', err);
       if (!haveBooking) {
-        panelNotice = { text: 'Could not read the ticket: ' + err.message };
+        noteFailure('Could not read the ticket: ' + err.message);
         ticketBookingCache[ticketId] = null;
         renderBookingPanel();
       }
@@ -2354,11 +2569,11 @@
       let bookingId = null;
 
       if (AI_ENABLED) {
-        renderPanelMessage(`<div style="color:${THEME.subtle};font-size:13px;">Finding booking reference…</div>`);
+        renderPanelLoading();
         const ext = await api.extract({ subject: ctx.subject, description: ctx.description });
         if (!ext.ok) {
           ticketBookingCache[ticketId] = null;
-          panelNotice = { text: 'Could not read a booking reference: ' + ((ext.data && ext.data.error) || 'extraction failed') };
+          noteFailure('Could not read a booking reference: ' + ((ext.data && ext.data.error) || 'extraction failed'));
           seedMemberLookupFromTicket();
           renderBookingPanel();
           return;
@@ -2368,7 +2583,7 @@
         // Extraction is deprecated. A ticket already linked to a booking still
         // resolves instantly; anything else waits for the agent to pick one via
         // Change Booking, which writes the link for next time.
-        renderPanelMessage(`<div style="color:${THEME.subtle};font-size:13px;">Looking for a linked booking…</div>`);
+        renderPanelLoading();
         const linked = await api.ticketBooking(ticketId);
         if (linked.ok && linked.data && linked.data.link) bookingId = linked.data.link.booking_id;
       }
@@ -2381,16 +2596,13 @@
         return;
       }
 
-      renderPanelMessage(`<div style="color:${THEME.subtle};font-size:13px;">Loading booking ${escapeHtml(bookingId)}…</div>`);
+      renderPanelLoading();
       const res = await api.booking(bookingId);
       if (!res.ok || !res.data.success) {
         // A reference resolved but TA has no such booking — a common, recoverable
         // state (typo, supplier ref, cancelled record, or a stale link row).
         ticketBookingCache[ticketId] = null;
-        panelNotice = {
-          text: `Reference "${bookingId}" ${AI_ENABLED ? 'was found in the ticket' : 'is linked to this ticket'} but no matching booking exists in TA.`,
-          bookingId,
-        };
+        noteFailure(`Reference "${bookingId}" ${AI_ENABLED ? 'was found in the ticket' : 'is linked to this ticket'} but no matching booking exists in TA.`, bookingId);
         seedMemberLookupFromTicket();
         renderBookingPanel();
         return;
@@ -2407,10 +2619,178 @@
     } catch (err) {
       console.error('[ta] load failed:', err);
       ticketBookingCache[ticketId] = null;
-      panelNotice = { text: 'Booking lookup failed: ' + err.message };
+      noteFailure('Booking lookup failed: ' + err.message);
       seedMemberLookupFromTicket();
       renderBookingPanel();
     }
+  }
+
+  // ===== DESK'S NATIVE REPLY COMPOSER =====
+  // Desk's own reply editor, not ours. Two things about it are measured, not
+  // assumed (live on 2026-09-16, recorded in tasks/zoho-endpoints.md):
+  //
+  //   - Its To address comes from `ticket.email`, read once when the page loaded.
+  //     Not the contact record, not the thread — proven on a migrated ticket
+  //     where all three disagreed. So a composer opened after syncTicketContact
+  //     repoints the ticket still addresses the OLD recipient. The PATCH itself
+  //     is fine and verified to persist; Desk simply never re-reads it.
+  //   - The quoted history is pasted into the body, and agents delete it by hand
+  //     on every reply.
+  //
+  // Both are repaired here rather than at the record, because the record is
+  // already right. DOM anchors are semantic suffixes, never build hashes:
+  //   -composebox-composeRow   one recipient row
+  //   -emailtag-item           one recipient chip, holding
+  //     -tag-text              its address, and
+  //     -tag-close             a real BUTTON that removes it
+  //   -tokenlist-placeholder   the row's address input
+  //   iframe.KB_Editor_iframe  the reply body, same-origin and editable
+  const SEL_COMPOSE_ROW = '[class*="-composebox-composeRow"]';
+  const SEL_EMAIL_CHIP  = '[class*="-emailtag-item"]';
+  const SEL_CHIP_TEXT   = '[class*="-tag-text"]';
+  const SEL_CHIP_CLOSE  = 'button[class*="-tag-close"]';
+  const SEL_TOKEN_INPUT = 'input[class*="-tokenlist-placeholder"]';
+  const SEL_EDITOR      = 'iframe.KB_Editor_iframe';
+
+  // `---- on <date> <sender> wrote ----`, the divider Desk puts above the quote.
+  //
+  // Deliberately NOT a bare run of dashes. A real reply body carries three of
+  // them: this divider, the agent signature's own 32-dash rule, and the quoted
+  // copy's. Measured on #587984 at lines 20, 5 and 80 respectively — so the
+  // loose rule would cut at line 5 and take the signature's phone list and
+  // member@traveladvantage.com with it.
+  const QUOTE_DIVIDER = /^\s*-{3,}\s*on\b.*\bwrote\s*-{3,}\s*$/i;
+
+  // Set by syncTicketContact when it changes ticket.email: { from, to }.
+  // Cleared once applied, or when the ticket changes.
+  let pendingRecipientFix = null;
+
+  function queueRecipientFix(from, to) {
+    if (!from || !to || from.toLowerCase() === to.toLowerCase()) return;
+    pendingRecipientFix = { from, to };
+  }
+
+  function chipAddress(chip) {
+    const el = chip.querySelector(SEL_CHIP_TEXT);
+    const raw = (el ? el.textContent : chip.textContent) || '';
+    const m = raw.match(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/);
+    return m ? m[0] : raw.trim();
+  }
+
+  // React owns these chips, so the address is added through the row's own input
+  // and removed with the row's own close button. Writing chip text directly
+  // would change what the agent SEES without changing what Desk SENDS — strictly
+  // worse than the stale address it was meant to fix.
+  function addRecipient(row, address) {
+    let input = row.querySelector(SEL_TOKEN_INPUT);
+    if (!input) {
+      // The input only materialises once the row is focused. A bare .click() is
+      // not enough; Desk wants the full mouse sequence.
+      const target = row.querySelector('[class*="-tokenlist-"]') || row;
+      ['mousedown', 'mouseup', 'click'].forEach((type) =>
+        target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window })));
+      input = row.querySelector(SEL_TOKEN_INPUT);
+    }
+    if (!input) return false;
+
+    // React tracks the previous value on the node, so assigning .value directly
+    // is swallowed as a no-op. Go through the prototype setter.
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    input.focus();
+    setter.call(input, address);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    ['keydown', 'keypress', 'keyup'].forEach((type) =>
+      input.dispatchEvent(new KeyboardEvent(type, {
+        key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true,
+      })));
+    return true;
+  }
+
+  function chipsIn(row) {
+    return [...row.querySelectorAll(SEL_EMAIL_CHIP)];
+  }
+
+  function hasAddress(row, address) {
+    return chipsIn(row).some((c) => chipAddress(c).toLowerCase() === address.toLowerCase());
+  }
+
+  // Add the new address FIRST and confirm the chip actually rendered, only then
+  // remove the stale one. The order matters: React renders the chip a tick after
+  // the Enter, so removing first — or removing on the strength of the add call
+  // alone — risks a composer addressed to nobody, which is a worse failure than
+  // the stale address this exists to fix. If the add cannot be confirmed the old
+  // chip stays and the agent is told.
+  let recipientFixInFlight = false;
+
+  async function repairComposerRecipients() {
+    const fix = pendingRecipientFix;
+    if (!fix || recipientFixInFlight) return;
+
+    // Only ever touch a chip holding the exact address we just replaced. That is
+    // what keeps this off the From row and off any Cc the agent added by hand —
+    // From carries a configured MWR address, never the customer's.
+    const row = [...document.querySelectorAll(SEL_COMPOSE_ROW)].find((r) => hasAddress(r, fix.from));
+    if (!row) return;
+
+    recipientFixInFlight = true;
+    try {
+      if (!hasAddress(row, fix.to)) {
+        addRecipient(row, fix.to);
+        // Give React a few frames to commit the chip before believing the add.
+        for (let i = 0; i < 12 && !hasAddress(row, fix.to); i++) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+
+      if (!hasAddress(row, fix.to)) {
+        pendingRecipientFix = null;   // do not retry every tick and re-toast
+        console.warn('[ta] could not set the composer recipient; leaving', fix.from, 'in place');
+        showToast('This reply is still addressed to ' + fix.from + '. Change it to '
+          + fix.to + ' by hand before sending.', 'warning');
+        return;
+      }
+
+      chipsIn(row)
+        .filter((c) => chipAddress(c).toLowerCase() === fix.from.toLowerCase())
+        .forEach((chip) => {
+          const close = chip.querySelector(SEL_CHIP_CLOSE);
+          if (close) close.click();
+        });
+      pendingRecipientFix = null;
+      showToast('Reply re-addressed to ' + fix.to, 'success');
+    } finally {
+      recipientFixInFlight = false;
+    }
+  }
+
+  // The quote is its own top-level child of the editor body, followed by the
+  // quoted message; everything before it is the agent's typing area and their
+  // signature. So: find that child, drop it and every sibling after it.
+  //
+  // Marked on the iframe once done so an agent who deliberately undoes the strip
+  // keeps their quote instead of watching the next poll eat it again.
+  function stripQuotedReply() {
+    const frame = document.querySelector(SEL_EDITOR);
+    if (!frame || frame.dataset.taQuoteStripped === '1') return;
+
+    let body = null;
+    try { body = frame.contentDocument && frame.contentDocument.body; } catch (e) { return; }
+    if (!body) return;
+
+    const kids = [...body.children];
+    const cut = kids.findIndex((el) =>
+      (el.innerText || '').split('\n').some((line) => QUOTE_DIVIDER.test(line)));
+    // No divider yet: the body may still be filling in, so do NOT mark it done.
+    if (cut === -1) return;
+
+    kids.slice(cut).forEach((el) => el.remove());
+    frame.dataset.taQuoteStripped = '1';
+    console.log('[ta] quoted reply removed (' + (kids.length - cut) + ' blocks)');
+  }
+
+  function tendComposer() {
+    repairComposerRecipients().catch((e) => console.warn('[ta] recipient repair failed:', e.message));
+    try { stripQuotedReply(); } catch (e) { console.warn('[ta] quote strip failed:', e.message); }
   }
 
   // ===== SPA NAVIGATION =====
@@ -2458,6 +2838,10 @@
     // Desk re-renders the conversation list on SPA nav and lazy load, so the
     // per-message buttons have to be re-applied, as the Freshdesk mount loop did.
     setInterval(injectConversationTranslate, 1500);
+    // The reply composer is mounted by Desk whenever the agent opens it, so it
+    // is watched the same way. Faster than the panel loop because the quote has
+    // to go before the agent starts typing into the body above it.
+    setInterval(tendComposer, 500);
   }
 
   if (document.readyState === 'loading') {

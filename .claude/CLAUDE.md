@@ -132,7 +132,8 @@ is the last open door — backlog §2).
 
 | Route | Purpose |
 |---|---|
-| `GET …/booking/:id` | booking lookup — DB cache first, live TA fetch on a miss |
+| `GET …/booking/:id` | booking lookup — DB cache first, live TA fetch on a miss. A cache hit re-parses the stored `data_row`, `booking_html` and `user_html`, so parser fixes reach old rows without a flush |
+| `GET …/booking/:id/ai-reconfirmation` | every AI reconfirmation attempt TA holds (`getAiZealBookingDetail`), newest first — status, time, email sent, hotel POC/HCN/channel. Never cached |
 | `POST …/find-user`, `GET …/user/:id`, `GET …/user/:id/reservations` | TA member search, profile, reservation history |
 | `POST …/extract` | **deprecated** — Groq booking-reference extraction; 410 while AI is off |
 | `POST …/translate` | **deprecated** — Google first, Groq fallback; 410 while AI is off |
@@ -185,7 +186,7 @@ they cost nothing and the flag is meant to be flippable.
 |---|---|
 | `services/parserService.js` | Parses the TA booking list `dataRow` (DataTables format) into a `booking`; parses booking detail HTML into `cleanHtml` + `details`; extracts the Zeal AI-reconfirmation status from `row[0]` |
 | `services/userService.js` | Parses the TA member profile HTML into a `user`; `findUser` for member search |
-| `services/bookingService.js` | `fetchAndCacheBooking` (TA fetch + DB cache) and `extractBookingId` (Groq, **deprecated**). Helpdesk-agnostic — its only inputs are text and a reference. Was `prewarmService.js` |
+| `services/bookingService.js` | `fetchAndCacheBooking` (TA fetch + DB cache), `fetchAiReconfirmation` (TA's AI reconfirmation popup data; `api_response` is a JSON *string*) and `extractBookingId` (Groq, **deprecated**). Helpdesk-agnostic — its only inputs are text and a reference. Was `prewarmService.js` |
 | `services/noteBuilder.js` | Builds the styled HTML for an internal note from booking + details + user + supplier |
 | `services/supplierService.js` | Static map of supplier names → contact email / URL / notes |
 | `services/translateService.js` | **Deprecated, still complete.** Google's free endpoint first, Groq as fallback. Google quotas per client IP and Render's egress IP is shared, so the fallback is the normal path, not an error path |
@@ -240,19 +241,54 @@ TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
 `@updateURL` / `@downloadURL`.
 
 **Injected UI:**
-- **Booking panel** — floating right-rail panel. Booking table, action row
-  (Post Note / View Note / Supplier Email / Rename Subject / Change Booking),
-  Member section (Profile + Reservations, Find Member, Post Member Note),
-  duplicates.
-- **Duplicates** — merged from a Desk ticket search and the link table, with
-  Preview / Merge in / Merge out modals. Desk has no merge endpoint; merge is
-  reproduced as a note on the survivor + a pointer note + a status PATCH.
+- **Rail** — one floating right-rail column holding three independent
+  collapsible cards, built by `buildCard` and repaired by `injectPanels`:
+  **TA Booking**, **TA Member**, **Other tickets**. Only the booking card's header
+  drags the rail; each card's `–`/`+` collapses its own body.
+- **TA Booking** — booking table (Status from list column 12; Hotel phone as TA
+  prints it, comma lists included; CXL = the penalty date, or a small
+  Non-refundable / Refundable tag, hover for the supplier's policy text — the
+  Refundable column decides refundability because the policy sentence is in the
+  supplier's language; AI Reconfirm badge toggles TA's reconfirmation detail
+  under the table), then Post Note / ✉ Email supplier over View
+  Note / 🔍 Change, then Rename Subject. The rename reason is optional free text (the
+  preset issue list was dropped) — leave it empty and the subject is just
+  `bookingId / supplierId`; Rename is disabled only when there is no booking ID.
+  The other-ticket search matches on those references, not the reason.
+  While a lookup is in flight the body is a bare spinner (`renderPanelLoading`,
+  keyframe from `ensureStyles`); when nothing is found it is the booking-search
+  field alone (prefilled with the stale reference, if there was one) — why it came up empty is a `[ta]` console warning (`noteFailure`), not
+  panel text. `wireChangeBooking` wires that field in both of its shapes: on its
+  own here, and behind the 🔍 Change toggle once a booking is on screen. There
+  is no "Fetch user" button: the Member card already searches the ticket contact
+  on its own, and an agent who wants a different member types it into that
+  card's own search.
+- **TA Member** — Profile + Reservations tabs, Find Member, Post Member Note.
+  Rendered by `renderMemberPanel`, which both `renderBookingPanel` and
+  `renderPanelMessage` call, so a booking lookup in flight never blanks a member
+  that is already resolved. When no booking resolves, the member is looked up
+  from the ticket contact automatically — `runQuietSearch`, which shows only a
+  spinner: the guessed address never reaches the search box or the card, and a
+  miss falls back to the ordinary empty state rather than announcing itself. One
+  hit is taken, several are offered under "Possible matches". The agent's own
+  search (`doFind`, behind 🔍 Find member) is unchanged and reports normally.
+- **Other tickets** (was "Duplicates") — merged from a Desk ticket search and
+  the link table. Each row offers `View` (preview, and merge that ticket into
+  this one) and `📤 Merge out`. Desk has no merge endpoint; merge is reproduced
+  as a note on the survivor + a pointer note + a status PATCH. Empty reads "No
+  other open tickets found."; the internal names (`taDupPanel`,
+  `renderDuplicates`, `duplicateCache`) still say duplicate.
 - **Per-conversation controls** — 🌐 Google translate and 🤖 AI translate,
   injected into each conversation header by a 1.5s polling loop (Desk re-renders
   the list on SPA nav and lazy load).
 - **Supplier email** — entirely client-side; recipient from
   `bookingData.supplier`, body built in the overlay, sent via Desk's `sendReply`
-  from the agent's session.
+  from the agent's session. From + To only — no CC field, and no subject box
+  (Zoho takes the subject from the ticket, so rename it first when a supplier
+  demands an exact format). The signature in `buildSupplierEmailHtml` is a fixed
+  block; the agent's name is the only variable in it and comes from the
+  one-time prompt stored in `ta_agent_name` (`/agents/me` is a 404 — see
+  `tasks/zoho-endpoints.md`), changeable from the modal's "change" link.
 
 **Key helpers:**
 - `THEME` — shared visual constants.
@@ -263,7 +299,8 @@ TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
 - `zdRequest` / `installTokenObserver` — same-origin Desk calls; the CSRF token
   is captured by patching `fetch` and `XMLHttpRequest.setRequestHeader`.
 - In-memory caches, reset on full reload: `ticketBookingCache`,
-  `reservationsCache`, `duplicateCache`, `chatCache`, `fromAddressCache`.
+  `reservationsCache`, `aiReconfCache`, `duplicateCache`, `chatCache`,
+  `fromAddressCache`.
 
 ### TA_Zoho_beta/
 

@@ -163,7 +163,9 @@ function buildNoteHtml(booking, cleanHtml, details, user, supplier = null) {
   if (user.secondaryMembers && user.secondaryMembers.length) {
     secondarySection = '<h4 style="' + h4Style + '">👥 Secondary Members</h4><div style="font-size:13px;line-height:1.8;">';
     user.secondaryMembers.forEach(function(m) {
-      secondarySection += '<div><strong>' + m.name + '</strong>';
+      // Plain weight: the primary member is the subject of the note; secondaries
+      // are context and should not compete with it.
+      secondarySection += '<div>' + m.name;
       if (m.country) secondarySection += ' — ' + m.country;
       if (m.status)  secondarySection += ' <span style="display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;background:#28a745;color:#fff;margin-left:6px;">' + m.status + '</span>';
       secondarySection += '</div>';
