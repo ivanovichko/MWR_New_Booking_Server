@@ -30,15 +30,19 @@
 <body>
 <div class="card">
   <h2>🔑 TravelAdvantage Session</h2>
-  <p class="sub">Paste your TA session cookie to authorize the server. Valid for ~3 days.</p>
+  <p class="sub">Paste a TA session cookie to authorize the server. The server keeps it alive on its own while it is in use; it expires after ~2 days of no lookups.</p>
 
   <div class="steps">
     <strong>How to get the cookie:</strong><br>
-    1. Open <code>traveladvantage.com/admin</code> and log in<br>
-    2. Press <code>F12</code> → Application → Cookies → traveladvantage.com<br>
-    3. Find the <code>traveladvantage</code> cookie<br>
-    4. Copy the <strong>Value</strong> and paste it below
+    1. Open a <strong>private / incognito window</strong> (not the browser you work in)<br>
+    2. Log into <code>traveladvantage.com/admin</code> there, OTP included<br>
+    3. Press <code>F12</code> → Application → Cookies → traveladvantage.com<br>
+    4. Copy the <strong>Value</strong> of the <code>traveladvantage</code> cookie and paste it below<br>
+    5. <strong>Close that window without logging out</strong>
   </div>
+  <p class="sub"><strong>Why a separate window:</strong> TA rotates its session cookie. If the server shares
+    the session you are working in, each side's rotation logs the other out, and you end up back at the
+    login/OTP screen. Logging out in the private window would kill the server's session too.</p>
 
   <label>Cookie Value</label>
   <textarea id="cookieValue" placeholder="nddt7c6jsdj6hpengqosthtr2dfocj0o"></textarea>
@@ -54,7 +58,8 @@
   }
 
   async function saveSession() {
-    const value = document.getElementById('cookieValue').value.trim();
+    // Accept the bare value or a pasted "traveladvantage=…" pair.
+    const value = document.getElementById('cookieValue').value.trim().replace(/^traveladvantage=/, '');
     if (!value) return showStatus('Please paste the cookie value.', 'error');
 
     const btn = document.getElementById('saveBtn');

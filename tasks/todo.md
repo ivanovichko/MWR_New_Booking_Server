@@ -1346,3 +1346,27 @@ the **acting agent**, which forces the in-page same-origin path over backend OAu
 ## Review
 
 _To be filled in after implementation._
+
+## Session 2026-11-23 — TA session keeps dropping into login/OTP
+
+TA started rotating the `traveladvantage` session id. The server reused the
+agent's own browser cookie and never saved the `Set-Cookie` TA sent back, so
+server and browser killed each other's session.
+
+- [x] `taFetch` core in `taAuthService`: stores rotated cookies, detects a
+      logged-out answer (401/403, redirect to login/OTP, login form in body),
+      retries once if a parallel request rotated the cookie meanwhile, never
+      stores the anonymous cookie a login page hands out
+- [x] Removed unrouted `initiateLogin`/`submitOtp` — admin login has reCAPTCHA,
+      the server cannot log in by itself
+- [x] `auth.html`: paste a cookie from a private window, then close it without
+      logging out; accepts a pasted `traveladvantage=…` pair too
+- [x] Mock-TA test (rotate + destroy old id, parallel GETs, external kill) passes
+- [ ] Deploy to Render, re-paste a private-window cookie, confirm the working
+      browser stops getting kicked and Render logs show `session cookie rotated`
+
+### Review
+Root cause was a shared session, not a short cookie. Unverified against real
+TA: the logged-out markers (`id="loginForm"`, `id="loginfrm"`, `/login|otp|verify`
+in the final URL) come from TA's public login pages; the OTP page's markup was
+not seen.

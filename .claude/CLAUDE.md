@@ -190,7 +190,7 @@ they cost nothing and the flag is meant to be flippable.
 | `services/noteBuilder.js` | Builds the styled HTML for an internal note from booking + details + user + supplier |
 | `services/supplierService.js` | Static map of supplier names → contact email / URL / notes |
 | `services/translateService.js` | **Deprecated, still complete.** Google's free endpoint first, Groq as fallback. Google quotas per client IP and Render's egress IP is shared, so the fallback is the normal path, not an error path |
-| `services/taAuthService.js` | TravelAdvantage cookie auth; `taGet`/`taPost` attach the stored session cookie and log a redacted request summary |
+| `services/taAuthService.js` | TravelAdvantage cookie auth; `taGet`/`taPost` (via `taFetch`) attach the stored session cookie, store rotated cookies, detect a logged-out answer, and log a redacted request summary |
 | `services/dbService.js` | PostgreSQL via `pg` — TA session, Zoho OAuth session, booking cache, ticket ↔ booking links |
 | `services/zohoDeskService.js` | Extension only. Self-client grant exchange, self-refreshing access token, `listOrganizations`, `postComment` |
 | `services/zohoTicketActionService.js` | Extension only. Posts the standard booking note through the OAuth token — the counterpart of what the overlay does with `zdPost` |
@@ -230,9 +230,22 @@ Dropping them is a separate, deliberate migration.
 
 ### Session management
 
-TravelAdvantage requires cookie-based auth. Agents paste their TA cookie at
+TravelAdvantage requires cookie-based auth. An agent pastes a TA cookie at
 `/auth`; it is stored in `ta_sessions` and retrieved per-request by
-`taAuthService`. Valid roughly three days.
+`taAuthService`.
+
+**The server must own its session.** TA rotates the `traveladvantage` session
+id (re-issued via `Set-Cookie`) and a rotated-away id is logged out. A cookie
+copied from the browser an agent works in is shared by two clients, so each
+side's rotation kills the other's copy — agents got dropped into login/OTP
+constantly (2026-11). So `/auth` says: log in from a private window, copy the
+cookie, close the window without logging out. `taFetch` saves every rotated
+cookie TA sends back, so the server's session lives as long as it is used
+(cookie `Max-Age` is 2 days). A logged-out answer (401/403, a redirect to
+`/login`/OTP, or the login form in the body) throws "TA session expired"; if
+another in-flight request rotated the cookie meanwhile it retries once first.
+The server cannot log in by itself: the admin login has reCAPTCHA (the old
+unrouted `initiateLogin`/`submitOtp` were removed for that reason).
 
 ### Userscript
 

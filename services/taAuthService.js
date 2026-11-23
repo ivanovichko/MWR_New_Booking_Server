@@ -1,7 +1,7 @@
 const fetch = require('node-fetch');
 const { storeSession, getSession } = require('./dbService');
 
-const TA_BASE = 'https://www.traveladvantage.com';
+const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36';
 
 // ─── Logging helpers ─────────────────────────────────────────────────────────
 const SNIPPET_LEN = 400;
@@ -49,103 +49,106 @@ function summarizeResponse(text, contentType = '') {
   return `<${len}b: ${snippet}${len > SNIPPET_LEN ? '…' : ''}>`;
 }
 
-// ─── Step 1: POST credentials, get OTP sent to email ─────────────────────────
-async function initiateLogin(username, password) {
-  const res = await fetch(`${TA_BASE}/login`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
-    },
-    body: new URLSearchParams({ email: username, password }),
-    redirect: 'manual',
-  });
+// ─── Session cookie tracking ─────────────────────────────────────────────────
+// TA's session cookie (`traveladvantage`) is re-issued on responses and the
+// session id rotates; once rotated, the old id is logged out. So the server
+// must (a) save whatever TA sends back, or its stored copy dies at the next
+// rotation, and (b) own its session outright — a cookie shared with a browser
+// the agent is working in means each side's rotation logs the other one out
+// (that is what dropped agents into OTP). auth.html says to paste the cookie
+// from a private window that is then left alone.
 
-  // Collect Set-Cookie headers from login response
-  const rawCookies = res.headers.raw()['set-cookie'] || [];
-  const sessionCookie = rawCookies.map(c => c.split(';')[0]).join('; ');
-
-  if (!sessionCookie) throw new Error('No cookies returned from TA login — check credentials');
-
-  await storeSession(sessionCookie);
-  console.log(`[ta] login step 1 — OTP sent (cookie len ${sessionCookie.length})`);
-  return { ok: true };
+// Merge `name=value` pairs from Set-Cookie headers into a Cookie header string.
+// Returns the input unchanged when nothing new arrived.
+function mergeSetCookies(cookie, setCookies) {
+  if (!setCookies.length) return cookie;
+  const jar = new Map();
+  for (const part of cookie.split(/;\s*/)) {
+    const i = part.indexOf('=');
+    if (i > 0) jar.set(part.slice(0, i).trim(), part.slice(i + 1));
+  }
+  for (const sc of setCookies) {
+    const pair = sc.split(';')[0];
+    const i = pair.indexOf('=');
+    if (i <= 0) continue;
+    const name = pair.slice(0, i).trim();
+    const value = pair.slice(i + 1);
+    // A deleted cookie ("deleted" / Max-Age=0) is not a new session.
+    if (!value || value === 'deleted' || /max-age=0\b/i.test(sc)) continue;
+    jar.set(name, value);
+  }
+  return [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
-// ─── Step 2: Submit OTP ───────────────────────────────────────────────────────
-async function submitOtp(otp) {
-  const cookie = await getSession();
-  if (!cookie) throw new Error('No session found — initiate login first');
+// TA answers a dead session with its login (or OTP) page, often as a 200 after
+// a redirect — a status check alone misses it.
+function looksLoggedOut(res, text) {
+  if (res.status === 401 || res.status === 403) return true;
+  if (/\/(login|otp|verify)/i.test(new URL(res.url).pathname)) return true;
+  return /id="(loginForm|loginfrm)"|name="otp"/i.test(text);
+}
 
-  const res = await fetch(`${TA_BASE}/verify-otp`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Cookie': cookie,
-      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
-    },
-    body: new URLSearchParams({ otp }),
-    redirect: 'manual',
-  });
+function sessionExpired() {
+  return new Error('TA session expired — please re-authenticate via /auth');
+}
 
-  const rawCookies = res.headers.raw()['set-cookie'] || [];
-  const fullCookie = rawCookies.map(c => c.split(';')[0]).join('; ');
-  const mergedCookie = [cookie, fullCookie].filter(Boolean).join('; ');
-  await storeSession(mergedCookie);
-  console.log(`[ta] login complete — session stored (len ${mergedCookie.length})`);
-  return { ok: true };
+// One authenticated request. Saves a rotated cookie from a logged-in response.
+// If the response is logged out but another request rotated the stored cookie
+// while this one was in flight (booking lookups fetch in parallel), retries
+// once with the newer cookie before giving up.
+async function taFetch(url, init, label) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cookie = await getSession();
+    if (!cookie) throw new Error('No TA session — please authenticate first via /auth');
+
+    const t0 = Date.now();
+    const res = await fetch(url, {
+      ...init,
+      headers: { ...init.headers, 'Cookie': cookie, 'User-Agent': UA },
+    });
+    const ms = Date.now() - t0;
+    const ct = res.headers.get('content-type') || '';
+    const text = await res.text();
+    console.log(`[ta] ${label} ${shortUrl(url)} → ${res.status} (${ms}ms, ${ct.split(';')[0]}) ${summarizeResponse(text, ct)}`);
+
+    if (looksLoggedOut(res, text)) {
+      const latest = await getSession();
+      if (attempt === 0 && latest && latest !== cookie) {
+        console.log('[ta] logged-out response with a stale cookie — retrying with the rotated one');
+        continue;
+      }
+      console.warn(`[ta] session expired (${label} ${shortUrl(url)})`);
+      throw sessionExpired();
+    }
+
+    const merged = mergeSetCookies(cookie, res.headers.raw()['set-cookie'] || []);
+    if (merged !== cookie) {
+      await storeSession(merged);
+      console.log('[ta] session cookie rotated — stored');
+    }
+    return { text, ct };
+  }
 }
 
 // ─── Make an authenticated GET request to TA ─────────────────────────────────
 async function taGet(url) {
-  const cookie = await getSession();
-  if (!cookie) throw new Error('No TA session — please authenticate first via /auth');
-
-  const t0 = Date.now();
-  const res = await fetch(url, {
-    headers: {
-      'Cookie': cookie,
-      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
-    },
-  });
-  const ms = Date.now() - t0;
-  const ct = res.headers.get('content-type') || '';
-  const text = await res.text();
-  console.log(`[ta] GET ${shortUrl(url)} → ${res.status} (${ms}ms, ${ct.split(';')[0]}) ${summarizeResponse(text, ct)}`);
-
-  if (res.status === 401 || res.status === 403) {
-    throw new Error('TA session expired — please re-authenticate via /auth');
-  }
+  const { text } = await taFetch(url, { headers: {} }, 'GET');
   return text;
 }
 
 // ─── Make an authenticated POST request to TA ────────────────────────────────
 async function taPost(url, body, extraHeaders = {}) {
-  const cookie = await getSession();
-  if (!cookie) throw new Error('No TA session — please authenticate first via /auth');
-
   console.log(`[ta] POST ${shortUrl(url)} body=${summarizeBody(body)}`);
-  const t0 = Date.now();
-  const res = await fetch(url, {
+  const { text } = await taFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
       'X-Requested-With': 'XMLHttpRequest',
       'Accept': 'application/json, text/javascript, */*; q=0.01',
-      'Cookie': cookie,
-      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
       ...extraHeaders,
     },
     body,
-  });
-  const ms = Date.now() - t0;
-  const ct = res.headers.get('content-type') || '';
-  const text = await res.text();
-  console.log(`[ta] POST ${shortUrl(url)} → ${res.status} (${ms}ms, ${ct.split(';')[0]}) ${summarizeResponse(text, ct)}`);
-
-  if (res.status === 401 || res.status === 403) {
-    throw new Error('TA session expired — please re-authenticate via /auth');
-  }
+  }, 'POST');
 
   try { return JSON.parse(text); }
   catch {
@@ -154,4 +157,4 @@ async function taPost(url, body, extraHeaders = {}) {
   }
 }
 
-module.exports = { initiateLogin, submitOtp, taGet, taPost };
+module.exports = { taGet, taPost, mergeSetCookies, looksLoggedOut };
