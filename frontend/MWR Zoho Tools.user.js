@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MWR Zoho Tools
 // @namespace    https://traveladvantage.com
-// @version      0.30.0
+// @version      0.36.1
 // @description  TA booking tools for Zoho Desk — booking panel, duplicates, notes, supplier email, chat translation
 // @match        https://desk.zoho.com/agent/*
 // @grant        GM_xmlhttpRequest
@@ -34,17 +34,14 @@
   // ===== CONFIG =====
   const BACKEND_URL = 'https://mwr-new-booking-server.onrender.com';
 
-  // ─── AI functionality — DEPRECATED 2026-09-15, disconnected not removed ────
-  // Zoho Desk ships AI out of the box, so the Groq booking-reference extraction
-  // and the 🌐 message translation are switched off. Every implementation below
-  // is intact — translateChatLines, toggleConversationTranslation, api.extract,
-  // api.translate — they are simply not reached. The backend has a matching
-  // AI_ENABLED flag and answers 410 on those routes; turn both on together.
-  //
-  // With extraction off the panel finds its booking from the ticket ↔ booking
-  // link table instead, and falls back to Change Booking when a ticket has no
-  // link yet.
-  const AI_ENABLED = false;
+  // ─── AI functionality — Groq booking-reference extraction ────────────────────
+  // Deprecated 2026-09-15, restored 2026-10-04. The backend has a matching
+  // AI_ENABLED flag (env on Render) and answers 410 on /extract when it is off;
+  // the two must be on together. Translation no longer goes through the backend
+  // — it is Zia's, same-origin (see ZIA TRANSLATION) — and ignores this flag. With this off the panel finds
+  // its booking from the ticket ↔ booking link table and falls back to Change
+  // Booking.
+  const AI_ENABLED = true;
 
   // Fallback only. resolveOrgId() prefers a value read from the live page so a
   // different org (or the .eu test org) works without editing the script.
@@ -318,20 +315,6 @@
     user:             (userId) => gmGet(`${BACKEND_URL}/api/user/${encodeURIComponent(userId)}`),
     userReservations: (userId) => gmGet(`${BACKEND_URL}/api/user/${encodeURIComponent(userId)}/reservations`),
     aiReconfirmation: (id)     => gmGet(`${BACKEND_URL}/api/booking/${encodeURIComponent(id)}/ai-reconfirmation`),
-    // Retried because it is idempotent and because Render's free tier sleeps: the
-    // first call after an idle spell answers with a wake-up page rather than
-    // JSON, which otherwise surfaces as a translation failure. Note, reply and
-    // merge calls are deliberately NOT retried — repeating those would post
-    // twice.
-    translate: async (text, target = 'en') => {
-      let last = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        last = await gmPost(`${BACKEND_URL}/api/translate`, { text, target });
-        if (last.ok && last.data && last.data.text) return last;
-        if (attempt < 2) await new Promise((r) => setTimeout(r, attempt === 0 ? 1500 : 4000));
-      }
-      return last;
-    },
     linkTicketBooking: (body)  => gmPost(`${BACKEND_URL}/api/ticket-booking`, body),
     ticketBooking:    (ticketId) =>
       gmGet(`${BACKEND_URL}/api/ticket-booking/${encodeURIComponent(ticketId)}`),
@@ -896,17 +879,29 @@
     body.id = id + 'Body';
     body.style.cssText = 'flex:1;overflow-y:auto;padding:11px 13px;';
 
+    // `collapsed` is the state to move to; collapseAllCards drives it too.
+    card._setCollapsed = (collapsed) => {
+      body.style.display = collapsed ? 'none' : 'block';
+      collapse.textContent = collapsed ? '+' : '–';
+      card.classList.toggle('ta-collapsed', collapsed);
+    };
     collapse.onclick = () => {
-      const hidden = body.style.display === 'none';
-      body.style.display = hidden ? 'block' : 'none';
-      collapse.textContent = hidden ? '–' : '+';
-      card.classList.toggle('ta-collapsed', !hidden);
+      card._setCollapsed(body.style.display !== 'none');
       layoutRail();
     };
 
     card.appendChild(header);
     card.appendChild(body);
     return { card, header, body, controls };
+  }
+
+  // One click folds every card; when all are already folded it opens them again.
+  const RAIL_CARD_IDS = ['taBookingPanel', 'taMemberPanel', 'taTicketPanel', 'taDupPanel'];
+  function toggleCollapseAll() {
+    const cards = RAIL_CARD_IDS.map((id) => document.getElementById(id)).filter(Boolean);
+    const collapse = cards.some((c) => !c.classList.contains('ta-collapsed'));
+    cards.forEach((c) => c._setCollapsed(collapse));
+    layoutRail();
   }
 
   // The one line a collapsed card shows after its title.
@@ -953,6 +948,12 @@
     gear.style.cssText = 'background:none;border:none;font-size:14px;color:#bbb;cursor:pointer;margin-right:4px;';
     gear.onclick = () => promptForSecret(true);
     booking.controls.insertBefore(gear, pin.nextSibling);
+    const all = document.createElement('button');
+    all.textContent = '⇕';
+    all.title = 'Collapse / expand all cards';
+    all.style.cssText = 'background:none;border:none;font-size:14px;color:#bbb;cursor:pointer;margin-right:4px;';
+    all.onclick = toggleCollapseAll;
+    booking.controls.insertBefore(all, gear.nextSibling);
     booking.body.innerHTML = `<div style="color:${THEME.subtle};font-size:13px;">Loading…</div>`;
 
     const member = buildCard('taMemberPanel', 'TA Member', '#007bff');
@@ -1035,6 +1036,259 @@
     appendMemberSection(body, user);
   }
 
+  // ===== TICKET PROPERTIES: priority, team, assignee =====
+  // All three save the moment they change, through the agent's own session.
+  //
+  // Measured on the live org (2026-09-17), and the reason every save re-checks
+  // what Desk returned instead of trusting the 200:
+  //   - PATCH {teamId, assigneeId} with an agent who is NOT in that team answers
+  //     200 and silently drops the assignee. So the assignee list only offers the
+  //     selected team's members, and a team change that excludes the current
+  //     assignee clears them explicitly and says so.
+  //   - priority: null clears it; "-None-" is stored as that literal string.
+  //   - Light agents cannot be assigned tickets; Zia agents are bots. Neither is
+  //     offered, but both still resolve to a name if already assigned.
+  let priorityValuesCache = null;
+  let priorityValuesLoading = null;
+  const deptPeopleCache = {};     // departmentId -> { agents, names, teams, failed? }
+  const deptPeopleLoading = {};
+
+  const normPriority = (p) => (p && p !== '-None-' ? p : null);
+
+  function loadPriorityValues() {
+    if (!priorityValuesLoading) {
+      priorityValuesLoading = zdGet('/organizationFields?module=tickets').then((res) => {
+        const field = ((res && res.data) || []).find((f) => f.apiName === 'priority');
+        priorityValuesCache = ((field && field.allowedValues) || [])
+          .filter((v) => v.value && v.value !== '-None-')
+          .map((v) => ({ value: v.value, color: v.colorCode || null }));
+      }).catch((err) => {
+        console.warn('[ta] priority values unavailable:', err.message);
+        priorityValuesCache = ['Low', 'Medium', 'High', 'Urgent'].map((value) => ({ value, color: null }));
+      });
+    }
+    return priorityValuesLoading;
+  }
+
+  function loadDeptPeople(departmentId) {
+    if (!deptPeopleLoading[departmentId]) {
+      deptPeopleLoading[departmentId] = (async () => {
+        const agents = [];
+        const names = {};
+        for (let from = 1; from < 5000; from += 100) {
+          const res = await zdGet(`/agents?limit=100&from=${from}&status=ACTIVE&departmentIds=${encodeURIComponent(departmentId)}`);
+          const page = (res && res.data) || [];
+          page.forEach((a) => {
+            const name = a.name || [a.firstName, a.lastName].filter(Boolean).join(' ') || a.emailId || String(a.id);
+            names[String(a.id)] = name;
+            if (!a.isLightAgent && !a.isZiaAgent && a.isConfirmed !== false) agents.push({ id: String(a.id), name });
+          });
+          if (page.length < 100) break;
+        }
+        agents.sort((x, y) => x.name.localeCompare(y.name));
+        const teamsRes = await zdGet(`/departments/${encodeURIComponent(departmentId)}/teams`);
+        const teams = ((teamsRes && teamsRes.teams) || [])
+          .map((t) => ({ id: String(t.id), name: t.name, agentIds: new Set((t.agents || []).map(String)) }))
+          .sort((x, y) => x.name.localeCompare(y.name));
+        deptPeopleCache[departmentId] = { agents, names, teams };
+      })().catch((err) => {
+        console.warn('[ta] agents/teams unavailable:', err.message);
+        deptPeopleCache[departmentId] = { agents: [], names: {}, teams: [], failed: err.message };
+      });
+    }
+    return deptPeopleLoading[departmentId];
+  }
+
+  // Custom picklist "Ticket Type" (cf_ticket_type). Every ticket the overlay opens
+  // is a reservation unless an agent already chose another type.
+  const TICKET_TYPE_RESERVATION = 'Reservation';
+  const ticketTypeChecked = new Set();
+  async function ensureTicketType(ticketId, current) {
+    if (ticketTypeChecked.has(ticketId)) return;
+    ticketTypeChecked.add(ticketId);
+    if (current && current !== 'None' && current !== '-None-') return;
+    try {
+      await zdPatch(`/tickets/${ticketId}`, { cf: { cf_ticket_type: TICKET_TYPE_RESERVATION } });
+    } catch (err) {
+      ticketTypeChecked.delete(ticketId);
+      console.warn('[ta] ticket type not set:', err.message);
+    }
+  }
+
+  // Saves, then reports what Desk actually kept — the caller compares.
+  async function saveTicketProps(ticketId, patch) {
+    let live = await zdPatch(`/tickets/${ticketId}`, patch);
+    if (!live || !live.id) live = await zdGet(`/tickets/${ticketId}`);
+    const meta = ticketMetaCache[ticketId];
+    if (meta) {
+      meta.priority = live.priority || null;
+      meta.teamId = live.teamId || null;
+      meta.assigneeId = live.assigneeId || null;
+    }
+    return live;
+  }
+
+  function renderTicketProps(container, ticketId) {
+    const meta = ticketMetaCache[ticketId];
+    const people = meta && meta.departmentId ? deptPeopleCache[meta.departmentId] : null;
+    const key = [ticketId, meta ? `${meta.priority}|${meta.teamId}|${meta.assigneeId}` : '-',
+      people ? 'p' : '-', priorityValuesCache ? 'v' : '-'].join('#');
+    if (container.dataset.key === key) return;
+    if (container.contains(document.activeElement)) return;
+    container.dataset.key = key;
+
+    const refresh = () => { if (isCurrentTicket(ticketId)) renderTicketPanel(); };
+    if (!priorityValuesCache) loadPriorityValues().then(refresh);
+    if (meta && meta.departmentId && !people) loadDeptPeople(meta.departmentId).then(refresh);
+    if (!meta || !priorityValuesCache || !people) {
+      container.innerHTML = `<div style="padding:6px 0;text-align:center;">${spinnerHtml(14)}</div>`;
+      return;
+    }
+
+    const priority = normPriority(meta.priority);
+    const prioColor = (priorityValuesCache.find((v) => v.value === priority) || {}).color;
+    const label = (t) => `<span style="font-size:11px;color:${THEME.muted};white-space:nowrap;">${t}</span>`;
+    const control = 'width:100%;box-sizing:border-box;padding:5px 7px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;background:#fff;color:' + THEME.text + ';';
+    container.innerHTML = `
+      <div style="display:grid;grid-template-columns:auto 1fr;gap:6px 9px;align-items:center;">
+        ${label('Priority')}
+        <select id="taPrioSel" style="${control}border-left:4px solid ${prioColor || '#d3d8de'};">
+          <option value="">— None —</option>
+          ${priorityValuesCache.map((v) => `<option value="${escapeHtml(v.value)}"${v.value === priority ? ' selected' : ''}>${escapeHtml(v.value)}</option>`).join('')}
+        </select>
+        ${label('Team')}
+        <select id="taTeamSel" style="${control}">
+          <option value="">— None —</option>
+          ${people.teams.map((t) => `<option value="${escapeHtml(t.id)}"${t.id === String(meta.teamId || '') ? ' selected' : ''}>${escapeHtml(t.name)}</option>`).join('')}
+        </select>
+        ${label('Assignee')}
+        <input id="taAssigneeInput" type="text" autocomplete="off" placeholder="Unassigned" style="${control}" />
+      </div>
+      ${people.failed ? `<div style="color:${THEME.danger};font-size:11px;margin-top:5px;">Could not load agents: ${escapeHtml(people.failed)}</div>` : ''}`;
+
+    const done = () => {
+      if (container.contains(document.activeElement)) document.activeElement.blur();
+      container.dataset.key = '';
+      refresh();
+    };
+
+    const prioSel = document.getElementById('taPrioSel');
+    prioSel.onchange = async () => {
+      const want = prioSel.value || null;
+      prioSel.disabled = true;
+      try {
+        const live = await saveTicketProps(ticketId, { priority: want });
+        if (normPriority(live.priority) !== want) throw new Error(`Desk kept "${normPriority(live.priority) || 'none'}"`);
+        showToast(`Priority → ${want || 'none'}`, 'success');
+      } catch (err) {
+        showToast('Priority not changed: ' + err.message, 'error');
+      }
+      done();
+    };
+
+    const teamSel = document.getElementById('taTeamSel');
+    teamSel.onchange = async () => {
+      const teamId = teamSel.value || null;
+      const team = teamId ? people.teams.find((t) => t.id === teamId) : null;
+      const prevAssignee = meta.assigneeId ? String(meta.assigneeId) : null;
+      const patch = { teamId };
+      // Desk would drop an assignee outside the new team without a word; do it
+      // on purpose and tell the agent.
+      const clearsAssignee = !!(team && prevAssignee && !team.agentIds.has(prevAssignee));
+      if (clearsAssignee) patch.assigneeId = null;
+      teamSel.disabled = true;
+      try {
+        const live = await saveTicketProps(ticketId, patch);
+        if (String(live.teamId || '') !== String(teamId || '')) throw new Error('Desk did not keep the team');
+        if (!clearsAssignee && String(live.assigneeId || '') !== String(prevAssignee || '')) {
+          showToast(`Team → ${team ? team.name : 'none'}, but Desk removed the assignee.`, 'warning');
+        } else if (clearsAssignee) {
+          showToast(`Team → ${team.name}. ${people.names[prevAssignee] || 'The assignee'} isn't in it, so the ticket is now unassigned.`, 'warning', 6000);
+        } else {
+          showToast(`Team → ${team ? team.name : 'none'}`, 'success');
+        }
+      } catch (err) {
+        showToast('Team not changed: ' + err.message, 'error');
+      }
+      done();
+    };
+
+    wireAssigneeSearch(document.getElementById('taAssigneeInput'), ticketId, meta, people, done);
+  }
+
+  // Type-to-search over the department's assignable agents, narrowed to the
+  // selected team's members. The list is position:fixed so the card's own
+  // scroll area cannot clip it.
+  function wireAssigneeSearch(input, ticketId, meta, people, done) {
+    const currentName = () => (meta.assigneeId ? (people.names[String(meta.assigneeId)] || 'Assigned (unknown agent)') : '');
+    input.value = currentName();
+
+    // One shared list on <body>, re-bound to whichever input is current, so card
+    // rebuilds cannot leave orphaned lists behind.
+    let list = document.getElementById('taAssigneeList');
+    if (!list) {
+      list = document.createElement('div');
+      list.id = 'taAssigneeList';
+      list.style.cssText = `position:fixed;display:none;z-index:1000002;max-height:220px;overflow-y:auto;background:#fff;`
+        + `border:1px solid #d3d8de;border-radius:5px;box-shadow:0 6px 20px rgba(0,0,0,.18);font-family:${THEME.font};font-size:12px;`;
+      document.body.appendChild(list);
+    }
+    list.style.display = 'none';
+
+    let matches = [];
+    let active = 0;
+    const candidates = () => {
+      const team = meta.teamId ? people.teams.find((t) => t.id === String(meta.teamId)) : null;
+      return team ? people.agents.filter((a) => team.agentIds.has(a.id)) : people.agents;
+    };
+    const draw = () => {
+      const q = input.value.trim().toLowerCase();
+      const pool = candidates();
+      const filtered = q && q !== currentName().toLowerCase() ? pool.filter((a) => a.name.toLowerCase().includes(q)) : pool;
+      matches = [{ id: null, name: '— Unassigned —' }].concat(filtered);
+      active = Math.min(active, matches.length - 1);
+      const r = input.getBoundingClientRect();
+      Object.assign(list.style, { display: 'block', left: r.left + 'px', top: (r.bottom + 2) + 'px', width: Math.max(r.width, 200) + 'px' });
+      list.innerHTML = matches.map((m, i) =>
+        `<div data-i="${i}" style="padding:5px 9px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;`
+        + `${i === active ? 'background:#eef2ff;' : ''}${m.id === null ? `color:${THEME.muted};` : ''}`
+        + `${String(m.id || '') === String(meta.assigneeId || '') ? 'font-weight:600;' : ''}">${escapeHtml(m.name)}</div>`).join('')
+        + (filtered.length ? '' : `<div style="padding:5px 9px;color:${THEME.subtle};">No matching agent${meta.teamId ? ' in this team' : ''}</div>`);
+    };
+    const close = () => { list.style.display = 'none'; };
+
+    const pick = async (m) => {
+      close();
+      input.disabled = true;
+      try {
+        const live = await saveTicketProps(ticketId, { assigneeId: m.id });
+        if (String(live.assigneeId || '') !== String(m.id || '')) throw new Error('Desk did not keep the assignee');
+        showToast(m.id ? `Assigned to ${m.name}` : 'Unassigned', 'success');
+      } catch (err) {
+        showToast('Assignee not changed: ' + err.message, 'error');
+      }
+      done();
+    };
+
+    input.addEventListener('focus', () => { input.select(); active = 0; draw(); });
+    input.addEventListener('input', () => { active = 0; draw(); });
+    input.addEventListener('blur', () => { setTimeout(() => { close(); if (input.isConnected && !input.disabled) input.value = currentName(); }, 150); });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') { active = Math.min(active + 1, matches.length - 1); draw(); e.preventDefault(); }
+      else if (e.key === 'ArrowUp') { active = Math.max(active - 1, 0); draw(); e.preventDefault(); }
+      else if (e.key === 'Enter') { if (matches[active]) pick(matches[active]); e.preventDefault(); }
+      else if (e.key === 'Escape') { input.blur(); e.preventDefault(); }
+    });
+    // mousedown, not click: it fires before the input's blur closes the list.
+    // Assigned, not added, so re-binding replaces the previous input's handler.
+    list.onmousedown = (e) => {
+      const row = e.target.closest('[data-i]');
+      if (!row) return;
+      e.preventDefault();
+      pick(matches[Number(row.dataset.i)]);
+    };
+  }
+
   // Actions on the Desk ticket itself, as opposed to the booking or the member.
   // Redrawn alongside the booking card because the rename is built from the
   // booking's references; a reason already typed survives the redraw (a member
@@ -1047,7 +1301,20 @@
     const keep = prev && ticketPanelFor === currentTicketId ? prev.value : '';
     ticketPanelFor = currentTicketId;
 
-    body.innerHTML = `
+    // Two parts. Properties are rebuilt only when what they show changes, and
+    // never under a focused control — this card is redrawn on every booking
+    // redraw, which would otherwise close an open assignee search mid-typing.
+    let props = document.getElementById('taTicketProps');
+    let renameBox = document.getElementById('taTicketRename');
+    if (!props || !renameBox) {
+      body.innerHTML = `<div id="taTicketProps"></div>`
+        + `<div id="taTicketRename" style="margin-top:10px;padding-top:9px;border-top:1px dashed ${THEME.border};"></div>`;
+      props = document.getElementById('taTicketProps');
+      renameBox = document.getElementById('taTicketRename');
+    }
+    renderTicketProps(props, currentTicketId);
+
+    renameBox.innerHTML = `
       <div style="font-size:11px;color:${THEME.muted};margin-bottom:5px;">Rename subject</div>
       <div style="display:flex;gap:5px;">
         <input id="taIssueReason" type="text" placeholder="Subject…" style="flex:1;min-width:0;padding:6px 8px;border:1px solid #d3d8de;border-radius:4px;font-size:12px;color:${THEME.text};" />
@@ -1334,9 +1601,7 @@
       const subject = buildSubject();
       await withButtonLoading(btn, null, async () => {
         try {
-          // classification 'Reservations' is Zoho's counterpart to the ticket
-          // type Freshdesk stamped on rename.
-          await zdPatch(`/tickets/${ticketId}`, { subject, classification: 'Reservations' });
+          await zdPatch(`/tickets/${ticketId}`, { subject, cf: { cf_ticket_type: TICKET_TYPE_RESERVATION } });
           if (ticketMetaCache[ticketId]) ticketMetaCache[ticketId].subject = subject;
           if (isCurrentTicket(ticketId)) setCardSummary('taTicketPanel', subject);
           showToast('Subject renamed — reload the ticket to see it in Desk.', 'success');
@@ -1980,11 +2245,11 @@
         ${rows.length ? '⚠ ' + rows.length + ' other ticket' + (rows.length === 1 ? '' : 's') : 'No other open tickets found.'}
       </div>
       ${searched ? `<div style="color:${THEME.subtle};font-size:9px;margin-bottom:7px;">searched: ${escapeHtml(searched)}</div>` : ''}
-      ${items}
-      <label style="display:flex;align-items:center;gap:5px;color:${THEME.subtle};font-size:10px;margin-top:4px;cursor:pointer;">
+      <label style="display:flex;align-items:center;gap:5px;color:${THEME.subtle};font-size:10px;margin-bottom:7px;cursor:pointer;">
         <input type="checkbox" id="taDupClosed" ${dupIncludeClosed ? 'checked' : ''} style="margin:0;" />
         incl. closed${hiddenCount > 0 ? ` (${hiddenCount} hidden)` : ''}
       </label>
+      ${items}
       <div style="display:flex;gap:5px;margin-top:6px;">
         <input id="taDupQuery" type="text" placeholder="Search tickets…" style="flex:1;min-width:0;padding:5px 8px;border:1px solid #ddd;border-radius:4px;font-size:11px;" />
         <button id="taDupGo" style="flex:0 0 auto;padding:5px 9px;border:1px solid #d3d8de;border-radius:4px;background:#fff;cursor:pointer;font-size:11px;">🔍</button>
@@ -2256,11 +2521,10 @@
   // not be translated or posted.
   //
   // Lines already arrive one per speaker / timestamp / message, so translating
-  // line by line preserves attribution and ordering for free. That is what the
-  // Freshdesk LLM prompt spent most of its rules defending; Google cannot
-  // reorder or invent lines, so the rules become unnecessary.
+  // line by line preserves attribution and ordering for free. Translation is
+  // Zia's (ziaTranslate) — an LLM, so line counts are checked per batch below.
   const CHAT_METADATA_MARKER = /^visitor'?s info\b/i;
-  const CHAT_CHUNK_CHARS = 1200;   // Google's endpoint is a GET; keep q short
+  const CHAT_CHUNK_CHARS = 4000;   // fewer calls: Zia 429s a burst of ~20
 
   function isTimestampLine(t) {
     return /^\d{1,2}:\d{2}\s?(am|pm)?$/i.test(t)
@@ -2298,29 +2562,34 @@
   }
 
   // Translates only the lines that carry language. Timestamps pass through
-  // untouched — Google would happily reformat them.
-  async function translateChatLines(lines) {
+  // untouched — a translator would happily reformat them.
+  async function translateChatLines(lines, departmentId) {
     const idx = [];
     lines.forEach((l, i) => { if (!isTimestampLine(l)) idx.push(i); });
     if (!idx.length) return { out: lines.slice(), translated: 0, failed: 0, provider: null };
+
+    const toEnglish = async (text) => {
+      try { return await ziaTranslate(text, 'ENGLISH', departmentId); } catch (e) {
+        console.warn('[translate] zia failed:', e.message);
+        return null;
+      }
+    };
 
     const out = lines.slice();
     let batch = [];
     let batchIdx = [];
     let translated = 0;
     let failed = 0;
-    let provider = null;
+    const provider = 'zia';
 
     const flush = async () => {
       if (!batch.length) return;
-      const res = await api.translate(batch.join('\n'), 'en');
-      const back = (res.ok && res.data && res.data.text) ? String(res.data.text).split('\n') : null;
-      if (res.ok && res.data && res.data.provider) provider = res.data.provider;
+      const res = await toEnglish(batch.join('\n'));
+      const back = res ? res.split('\n') : null;
 
-      // Google routinely 429s from Render's shared egress IP, so the Groq
-      // fallback usually answers — and an LLM does not reliably preserve line
-      // counts. Only trust a batch whose count survived; otherwise translate one
-      // line at a time so a merge can never reattribute text to another speaker.
+      // An LLM does not reliably preserve line counts. Only trust a batch whose
+      // count survived; otherwise translate one line at a time so a merge can
+      // never reattribute text to another speaker.
       if (back && back.length === batch.length) {
         batchIdx.forEach((target, k) => {
           const t = back[k].trim();
@@ -2328,11 +2597,10 @@
         });
       } else {
         for (let k = 0; k < batch.length; k++) {
-          const one = await api.translate(batch[k], 'en');
-          if (one.ok && one.data && one.data.text) {
-            out[batchIdx[k]] = String(one.data.text).trim();
+          const one = await toEnglish(batch[k]);
+          if (one) {
+            out[batchIdx[k]] = one.trim();
             translated++;
-            if (one.data.provider) provider = one.data.provider;
           } else {
             failed++;   // leave the original in place, but say so
           }
@@ -2365,8 +2633,18 @@
   const CONV_BODY_SEL  = '[class*="-richtextcontent-"]';
   const CONV_WRAP_SEL  = '[class*="-commentlistitemcommon-contentWrapper"]';
 
+  // An email entry holds two bodies: the collapsed preview and the full message.
+  // Expanding or collapsing it hides one's container and shows the other, so the
+  // body — and where a translation goes — is resolved at click time, never when
+  // the button was injected. A box attached to the preview vanished the moment
+  // Desk expanded the email (it auto-expands the latest one), which read as the
+  // button doing nothing.
+  const isShown = (el) => !!el && el.isConnected && el.getClientRects().length > 0;
+  const visibleConvBody = (block) =>
+    [...block.querySelectorAll(CONV_BODY_SEL)].find((b) => isShown(b) && (b.innerText || '').trim()) || null;
+
+  // Zia, same-origin — not behind the backend's AI_ENABLED flag.
   function injectConversationTranslate() {
-    if (!AI_ENABLED) return;   // deprecated — see the AI_ENABLED note at the top
     document.querySelectorAll(CONV_BLOCK_SEL).forEach((block) => {
       if (block.querySelector('.ta-conv-translate')) return;
       const body = block.querySelector(CONV_BODY_SEL);
@@ -2382,25 +2660,33 @@
       btn.type = 'button';
       btn.textContent = '🌐';
       btn.title = 'Translate this message to English';
-      btn.style.cssText = 'flex:0 0 auto;align-self:flex-start;margin-left:6px;width:26px;height:26px;line-height:1;padding:0;'
+      // visibility:visible because on emails the host is Desk's hover-only "more"
+      // wrapper (visibility:hidden until hovered); a visible child still shows.
+      btn.style.cssText = 'visibility:visible;flex:0 0 auto;align-self:flex-start;margin-left:6px;width:26px;height:26px;line-height:1;padding:0;'
         + 'border:1px solid rgba(128,128,128,0.45);border-radius:5px;background:transparent;color:inherit;cursor:pointer;font-size:13px;';
       btn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
-        toggleConversationTranslation(block, body, btn);
+        toggleConversationTranslation(block, btn);
       });
       host.appendChild(btn);
     });
   }
 
-  async function toggleConversationTranslation(block, body, btn) {
+  async function toggleConversationTranslation(block, btn) {
     const existing = block.querySelector('.ta-conv-translation');
-    if (existing) {
+    // A box whose container Desk has since hidden (the email was expanded or
+    // collapsed) is stranded: drop it and translate the body now on screen.
+    if (existing && !isShown(existing.parentElement)) existing.remove();
+    else if (existing) {
       const hidden = existing.style.display === 'none';
       existing.style.display = hidden ? 'block' : 'none';
       btn.style.background = hidden ? 'rgba(111,66,193,0.18)' : 'transparent';
       return;
     }
+
+    const body = visibleConvBody(block);
+    if (!body) { showToast('Nothing to translate in this message.', 'warning'); return; }
 
     await withButtonLoading(btn, null, async () => {
       // extractChatLines also trims a chat's "Visitor's Info" metadata table; on
@@ -2409,7 +2695,7 @@
       const { lines, trimmedMetadata } = extractChatLines(body.innerHTML);
       if (!lines.length) { showToast('Nothing to translate in this message.', 'warning'); return; }
 
-      const result = await translateChatLines(lines);
+      const result = await translateChatLines(lines, (ticketMetaCache[getZohoTicketId()] || {}).departmentId);
       const translated = result.out;
       if (!result.translated) {
         showToast('Translation failed — showing the original text.', 'error');
@@ -2431,7 +2717,9 @@
             : `<div>${escapeHtml(l)}</div>`)).join('')
         + `<div style="margin-top:7px;"><button class="ta-conv-post" style="padding:3px 9px;border:1px solid ${THEME.success};border-radius:4px;background:transparent;color:${THEME.success};font-size:11px;font-weight:600;cursor:pointer;">📋 Post as note</button></div>`;
 
-      body.insertAdjacentElement('afterend', box);
+      // Desk may have expanded/collapsed the email during the Zia call.
+      const target = isShown(body) ? body : (visibleConvBody(block) || body);
+      target.insertAdjacentElement('afterend', box);
       btn.style.background = 'rgba(111,66,193,0.18)';
       const boxTicketId = getZohoTicketId();   // the conversation this box sits in
 
@@ -2717,6 +3005,10 @@
   // from address" — on a ticket whose only thread is inbound that resolved to the
   // CUSTOMER's address, which Zoho rejected as INVALID_DATA. It would have been
   // worse if it had succeeded.
+  // Departments with no mailbox of their own (Travel Support returns an empty
+  // list) send from Customer Support's address instead.
+  const FALLBACK_FROM = { address: 'support@mwrlife.com', displayName: 'MWR Life Support', isDefault: true };
+
   async function fetchFromAddresses(departmentId) {
     if (!departmentId) return [];
     if (fromAddressCache[departmentId]) return fromAddressCache[departmentId];
@@ -2728,6 +3020,7 @@
         displayName: r.displayName || '',
         isDefault: !!r.isDepartmentDefault,
       }));
+    if (!rows.length) rows.push(FALLBACK_FROM);
     fromAddressCache[departmentId] = rows;
     return rows;
   }
@@ -2971,8 +3264,12 @@
         contactLastName: ctx.contactLastName || null,
         ticketEmail: ctx.ticket.email || null,
         departmentId: ctx.ticket.departmentId || null,
+        priority: ctx.ticket.priority || null,
+        teamId: ctx.ticket.teamId || null,
+        assigneeId: ctx.ticket.assigneeId || null,
       };
       ticketMetaCache[ticketId] = meta;
+      ensureTicketType(ticketId, ctx.ticket.cf && ctx.ticket.cf.cf_ticket_type);
       if (!isCurrentTicket(ticketId)) return;
       currentTicketMeta = meta;
       currentChatThreadId = ctx.chatThreadId;
@@ -3233,9 +3530,242 @@
     console.log('[ta] quoted reply removed (' + (kids.length - cut) + ' blocks)');
   }
 
+  // ===== ZIA TRANSLATION =====
+  // Desk's own Zia translation, minus its modal. Used by the reply button beside
+  // Save draft and by the per-message 🌐 buttons. Recorded live on 2026-10-18:
+  //
+  //   POST /ziagpt/assistance
+  //   { content, actions: [{ type: 'TRANSLATE', language: 'FRENCH' }], departmentId }
+  //   → { result: { language, text } }   text is plain, \n-separated, HTML-escaped
+  //
+  // `language` is a strict uppercase enum (422 on 'French', 'fr', 'FRANCE');
+  // unsupported-but-real languages answer 400 LANGUAGE_NOT_SUPPORTED, and
+  // bursts get 429. TA's "Prefer'd Language" is free-ish text and has been seen
+  // holding a country ("France"), so names, countries and ISO codes all map.
+  //
+  // The signature is bracketed by title="sign_holder::start|end" divs; Zia sends
+  // only what is above it, and so does this.
+  const ZIA_LANGUAGES = {
+    ENGLISH:             ['english', 'en', 'united kingdom', 'united states', 'usa', 'australia', 'canada', 'ireland', 'new zealand'],
+    FRENCH:              ['french', 'francais', 'français', 'fr', 'france', 'belgium', 'belgique'],
+    SPANISH:             ['spanish', 'espanol', 'español', 'es', 'spain', 'españa', 'mexico', 'méxico', 'argentina', 'colombia', 'chile', 'peru'],
+    PORTUGUESE:          ['portuguese', 'portugues', 'português', 'pt', 'pt-br', 'portugal', 'brazil', 'brasil'],
+    GERMAN:              ['german', 'deutsch', 'de', 'germany', 'deutschland', 'austria', 'österreich'],
+    ITALIAN:             ['italian', 'italiano', 'it', 'italy', 'italia'],
+    DUTCH:               ['dutch', 'nederlands', 'nl', 'netherlands', 'holland'],
+    RUSSIAN:             ['russian', 'ru', 'russia'],
+    POLISH:              ['polish', 'polski', 'pl', 'poland', 'polska'],
+    TURKISH:             ['turkish', 'tr', 'turkey', 'türkiye'],
+    ARABIC:              ['arabic', 'ar', 'saudi arabia', 'egypt', 'united arab emirates', 'uae', 'morocco'],
+    JAPANESE:            ['japanese', 'ja', 'japan'],
+    KOREAN:              ['korean', 'ko', 'korea', 'south korea'],
+    CHINESE_SIMPLIFIED:  ['chinese', 'chinese simplified', 'simplified chinese', 'mandarin', 'zh', 'zh-cn', 'china'],
+    CHINESE_TRADITIONAL: ['chinese traditional', 'traditional chinese', 'zh-tw', 'taiwan', 'hong kong'],
+    HINDI:               ['hindi', 'hi', 'india'],
+    GREEK:               ['greek', 'el', 'greece'],
+    HEBREW:              ['hebrew', 'he', 'israel'],
+    ROMANIAN:            ['romanian', 'ro', 'romania'],
+    CZECH:               ['czech', 'cs', 'czech republic', 'czechia'],
+    SWEDISH:             ['swedish', 'sv', 'sweden'],
+    DANISH:              ['danish', 'da', 'denmark'],
+    HUNGARIAN:           ['hungarian', 'hu', 'hungary'],
+    UKRAINIAN:           ['ukrainian', 'uk', 'ukraine'],
+    VIETNAMESE:          ['vietnamese', 'vi', 'vietnam', 'viet nam'],
+    THAI:                ['thai', 'th', 'thailand'],
+    INDONESIAN:          ['indonesian', 'id', 'indonesia', 'bahasa indonesia'],
+    MALAY:               ['malay', 'ms', 'malaysia', 'bahasa melayu'],
+    FILIPINO:            ['filipino', 'tagalog', 'tl', 'philippines'],
+    URDU:                ['urdu', 'ur', 'pakistan'],
+    TAMIL:               ['tamil', 'ta'],
+    CROATIAN:            ['croatian', 'hr', 'croatia'],
+    SLOVAK:              ['slovak', 'sk', 'slovakia'],
+    SLOVENIAN:           ['slovenian', 'slovene', 'sl', 'slovenia'],
+  };
+  // The Country fallback. Two-letter codes are kept apart from the language
+  // aliases above because the two ISO lists collide: AR is Argentina but
+  // Arabic, IN India but nothing, CA Canada but Catalan, UK the country but
+  // Ukrainian.
+  const ZIA_LANGUAGE_BY_COUNTRY = {
+    gb: 'ENGLISH', uk: 'ENGLISH', us: 'ENGLISH', au: 'ENGLISH', ca: 'ENGLISH', ie: 'ENGLISH', nz: 'ENGLISH',
+    fr: 'FRENCH', be: 'FRENCH', lu: 'FRENCH', mc: 'FRENCH',
+    es: 'SPANISH', mx: 'SPANISH', ar: 'SPANISH', co: 'SPANISH', cl: 'SPANISH', pe: 'SPANISH', ve: 'SPANISH',
+    ec: 'SPANISH', uy: 'SPANISH', py: 'SPANISH', bo: 'SPANISH', cr: 'SPANISH', pa: 'SPANISH', do: 'SPANISH',
+    gt: 'SPANISH', hn: 'SPANISH', sv: 'SPANISH', ni: 'SPANISH', pr: 'SPANISH',
+    pt: 'PORTUGUESE', br: 'PORTUGUESE', ao: 'PORTUGUESE', mz: 'PORTUGUESE',
+    de: 'GERMAN', at: 'GERMAN', it: 'ITALIAN', nl: 'DUTCH', ru: 'RUSSIAN', pl: 'POLISH', tr: 'TURKISH',
+    sa: 'ARABIC', eg: 'ARABIC', ae: 'ARABIC', ma: 'ARABIC', qa: 'ARABIC', kw: 'ARABIC', jo: 'ARABIC',
+    jp: 'JAPANESE', kr: 'KOREAN', cn: 'CHINESE_SIMPLIFIED', tw: 'CHINESE_TRADITIONAL', hk: 'CHINESE_TRADITIONAL',
+    in: 'HINDI', gr: 'GREEK', cy: 'GREEK', il: 'HEBREW', ro: 'ROMANIAN', md: 'ROMANIAN', cz: 'CZECH',
+    se: 'SWEDISH', dk: 'DANISH', hu: 'HUNGARIAN', ua: 'UKRAINIAN', vn: 'VIETNAMESE', th: 'THAI',
+    id: 'INDONESIAN', my: 'MALAY', ph: 'FILIPINO', pk: 'URDU', hr: 'CROATIAN', sk: 'SLOVAK', si: 'SLOVENIAN',
+  };
+  const ZIA_LANGUAGE_BY_ALIAS = Object.entries(ZIA_LANGUAGES).reduce((acc, [zia, aliases]) => {
+    aliases.forEach((a) => { acc[a] = zia; });
+    return acc;
+  }, {});
+
+  function ziaLanguage(raw) {
+    return ZIA_LANGUAGE_BY_ALIAS[String(raw || '').trim().toLowerCase()] || null;
+  }
+
+  // Preferred language first, then the member's country. Null means ask.
+  function replyLanguageFor(user) {
+    if (!user) return null;
+    const fromLanguage = ziaLanguage(user.language);
+    if (fromLanguage) return { language: fromLanguage, via: null };
+    const country = String(user.country || '').trim().toLowerCase();
+    const fromCountry = ZIA_LANGUAGE_BY_COUNTRY[country] || ziaLanguage(country);
+    return fromCountry ? { language: fromCountry, via: `country ${user.country}` } : null;
+  }
+
+  const ziaLanguageLabel = (zia) => zia.charAt(0) + zia.slice(1).toLowerCase().replace(/_/g, ' ');
+
+  // One Zia call. Same-origin through the agent's session; the result is
+  // decoded because Zia HTML-escapes its plain-text output (&apos; and friends).
+  async function ziaTranslate(content, language, departmentId) {
+    const res = await zdPost('/ziagpt/assistance', {
+      content,
+      actions: [{ type: 'TRANSLATE', language }],
+      departmentId,
+    });
+    const text = res && res.result && res.result.text;
+    if (!text) throw new Error('Zia returned no text');
+    const decoder = document.createElement('textarea');
+    decoder.innerHTML = text;
+    return decoder.value.replace(/\s+$/, '');
+  }
+
+  // Shown on every reply-translate click, preselected with the member's language
+  // so confirming is one Enter, but any language can be chosen — English
+  // included. Resolves to a Zia language, or null if closed.
+  function pickReplyLanguage(anchor, preselect, note) {
+    return new Promise((resolve) => {
+      const r = anchor.getBoundingClientRect();
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - 280));
+      const { modal, body, closeBtn } = createModal('taReplyLangModal', 'Translate reply to…', {
+        style: `top:${Math.round(r.bottom + 6)}px;left:${Math.round(left)}px;width:270px;`,
+        noDrag: true,
+      });
+      const info = document.createElement('div');
+      info.style.cssText = `font-size:12px;color:${THEME.muted};margin-bottom:10px;line-height:1.4;`;
+      info.textContent = note;
+      const select = document.createElement('select');
+      select.style.cssText = 'width:100%;padding:6px;font-size:13px;margin-bottom:12px;';
+      select.innerHTML = Object.keys(ZIA_LANGUAGES)
+        .map((zia) => `<option value="${zia}"${zia === preselect ? ' selected' : ''}>${escapeHtml(ziaLanguageLabel(zia))}</option>`).join('');
+      const go = document.createElement('button');
+      go.type = 'button';
+      go.textContent = '🌐 Translate';
+      go.style.cssText = `width:100%;padding:7px;border:none;border-radius:5px;background:${THEME.primary};color:#fff;cursor:pointer;font-size:13px;`;
+      body.append(info, select, go);
+
+      let done = false;
+      const finish = (value) => { if (done) return; done = true; modal.remove(); resolve(value); };
+      go.addEventListener('click', () => finish(select.value));
+      select.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); finish(select.value); }
+        if (e.key === 'Escape') { e.preventDefault(); finish(null); }
+      });
+      closeBtn.onclick = () => finish(null);
+      select.focus();
+    });
+  }
+
+  const SEL_COMPOSE_RIGHT = '[class*="-composebox-rightContainer"]';
+  const SEL_SIGN_START    = '[title="sign_holder::start"]';
+
+  function injectReplyTranslate() {
+    const right = document.querySelector(SEL_COMPOSE_RIGHT);
+    if (!right || right.querySelector('.ta-reply-translate')) return;
+    const btn = document.createElement('button');
+    btn.className = 'ta-reply-translate';
+    btn.type = 'button';
+    btn.textContent = '🌐 Translate';
+    btn.title = 'Translate the reply (member\'s language preselected) and insert it above the original';
+    btn.style.cssText = 'flex:0 0 auto;align-self:center;margin-right:8px;padding:3px 9px;line-height:1.4;'
+      + 'border:1px solid rgba(128,128,128,0.45);border-radius:5px;background:transparent;color:inherit;cursor:pointer;font-size:12px;';
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      translateReply(btn).catch((err) => {
+        console.warn('[translate] reply failed:', err.message);
+        showToast('Translation failed: ' + err.message, 'error');
+      });
+    });
+    right.insertBefore(btn, right.firstChild);
+  }
+
+  // The reply text above the signature, line breaks intact. innerText needs
+  // layout, so the nodes are cloned into an off-screen box in the top document —
+  // never into the editor, where even a momentary node would touch the draft.
+  function replyTextAboveSignature(body) {
+    const sign = body.querySelector(SEL_SIGN_START);
+    const nodes = sign
+      ? [...sign.parentNode.childNodes].slice(0, [...sign.parentNode.childNodes].indexOf(sign))
+      : [...body.childNodes];
+    const box = document.createElement('div');
+    box.style.cssText = 'position:fixed;left:-99999px;top:0;width:600px;white-space:normal;';
+    nodes.forEach((n) => box.appendChild(n.cloneNode(true)));
+    // Desk ends every line's div with a placeholder <br> that innerText counts
+    // as a second newline. A <br> that is a blank line's only child stays.
+    box.querySelectorAll('br').forEach((br) => { if (!br.nextSibling && br.previousSibling) br.remove(); });
+    document.body.appendChild(box);
+    const text = box.innerText;
+    box.remove();
+    return text.trim();
+  }
+
+  async function translateReply(btn) {
+    const ticketId = currentTicketId;
+    const frame = document.querySelector(SEL_EDITOR);
+    const body = frame && frame.contentDocument && frame.contentDocument.body;
+    if (!body) { showToast('Open the reply editor first.', 'warning'); return; }
+
+    let content = replyTextAboveSignature(body);
+    if (!content) { showToast('The reply is empty.', 'warning'); return; }
+
+    const user = getDisplayUser();
+    const resolved = replyLanguageFor(user);
+    const note = !user ? 'No member is loaded for this ticket.'
+      : resolved ? `Member: ${ziaLanguageLabel(resolved.language)}${resolved.via ? ` (from ${resolved.via} — no preferred language)` : ''}.`
+      : user.language ? `Preferred language "${user.language}" is not one Zia can translate to.`
+      : 'This member has no preferred language or usable country.';
+    const language = await pickReplyLanguage(btn, resolved ? resolved.language : null, note);
+    if (!language || !isCurrentTicket(ticketId) || !body.isConnected) return;
+    content = replyTextAboveSignature(body);   // the agent may have typed meanwhile
+    if (!content) return;
+
+    const departmentId = (ticketMetaCache[ticketId] || {}).departmentId;
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '🌐 Translating…';
+    try {
+      const text = await ziaTranslate(content, language, departmentId);
+      // The editor may have closed, or the agent moved on, while Zia worked.
+      if (!isCurrentTicket(ticketId) || !body.isConnected) return;
+
+      const lines = text.split('\n');
+      const doc = body.ownerDocument;
+      const block = doc.createElement('div');
+      // Translation first, then a ***** separator, then the agent's original.
+      block.innerHTML = lines.map((l) => `<div>${l.trim() ? escapeHtml(l) : '<br>'}</div>`).join('')
+        + '<div><br></div><div>*****</div><div><br></div>';
+      // Same container replyTextAboveSignature read from, so the block lands
+      // directly above the original text and never inside the signature.
+      const sign = body.querySelector(SEL_SIGN_START);
+      const container = sign ? sign.parentNode : body;
+      container.insertBefore(block, container.firstChild);
+      console.log(`[translate] reply → ${language} (${content.length} chars)`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  }
+
   function tendComposer() {
     repairComposerRecipients().catch((e) => console.warn('[ta] recipient repair failed:', e.message));
     try { stripQuotedReply(); } catch (e) { console.warn('[ta] quote strip failed:', e.message); }
+    try { injectReplyTranslate(); } catch (e) { console.warn('[ta] reply translate inject failed:', e.message); }
   }
 
   // ===== SPA NAVIGATION =====

@@ -149,7 +149,9 @@ exchange), `GET /zoho/config` (diagnostic, returns no secrets), `GET /zoho/orgs`
 `POST /zoho/member-note`. These write through the org-level OAuth token, which
 is why they have no `/api` twin.
 
-### AI is deprecated and disconnected
+### AI — restored 2026-10-04 (was deprecated and disconnected 2026-09-15)
+
+**Current state: ON in the overlay (`AI_ENABLED = true`); the server needs `AI_ENABLED=true` in Render's env.** The text below describes the off state and how the flag works.
 
 Zoho Desk ships AI out of the box, so as of **2026-09-15** the Groq-backed
 booking-reference extraction and the Google/Groq translation are switched off.
@@ -161,8 +163,9 @@ imported. One flag on each side:
   While off, `…/extract` and `…/translate` answer **410** with
   `code: "AI_DISABLED"` — 410 rather than 404 so a caller can tell "switched
   off" from "wrong URL".
-- `frontend/MWR Zoho Tools.user.js` → `const AI_ENABLED = false`. While off the
-  🌐 per-message buttons are not injected and extraction is skipped.
+- `frontend/MWR Zoho Tools.user.js` → `const AI_ENABLED = false`. While off,
+  extraction is skipped. Translation is not affected: since 2026-10-18 the
+  overlay translates through Zia (same-origin), never the backend's `…/translate`.
 
 **Turn both on together.** The server flag alone leaves the overlay silent; the
 overlay flag alone gets 410s.
@@ -314,10 +317,22 @@ unrouted `initiateLogin`/`submitOtp` were removed for that reason).
   miss falls back to the ordinary empty state rather than announcing itself. One
   hit is taken, several are offered under "Possible matches". The agent's own
   search (`doFind`, behind 🔍 Find member) is unchanged and reports normally.
-- **Ticket** — actions on the Desk ticket itself; for now Rename Subject
-  (`renderTicketPanel`, redrawn with the booking card since the subject is built
-  from the booking's references; a typed reason survives redraws on the same
-  ticket). One `Subject…` field: with booking refs the typed text is appended
+- **Ticket type** — `ensureTicketType` sets the custom picklist `cf_ticket_type` to `Reservation` (singular) on every ticket the overlay opens, once per page, only when empty/None; Rename Subject sets it too. PATCH shape `{ cf: { cf_ticket_type } }`. The old `classification: 'Reservations'` was a different field and an invalid value.
+- **Ticket** — actions on the Desk ticket itself. **Priority** (the org's own
+  picklist, colour stripe from its `colorCode`), **Team** and **Assignee**
+  (type-to-search over the department's assignable agents — no light agents or
+  Zia bots — narrowed to the selected team's members) each save the moment they
+  change, through the agent's session. Desk answers 200 while silently dropping
+  an assignee who is not in the ticket's team, so every save compares what Desk
+  returned (`saveTicketProps`) and a team change that excludes the current
+  assignee clears them explicitly with a warning. Priority "none" is sent as
+  `null`, never `"-None-"`. Agents/teams load once per department
+  (`loadDeptPeople`), priority values once per page. The properties block is
+  rebuilt only when its values change and never under a focused control, since
+  the card is redrawn on every booking redraw. Findings: `tasks/zoho-endpoints.md`.
+  Below it, Rename Subject (`renderTicketPanel`, redrawn with the booking card
+  since the subject is built from the booking's references; a typed reason
+  survives redraws on the same ticket). One `Subject…` field: with booking refs the typed text is appended
   (`bookingId / supplierId / <typed>`, typed part optional); with none the typed
   text is the whole subject. Disabled only when the result would be empty. The
   other-ticket search matches on the references, not the free text.
@@ -327,9 +342,30 @@ unrouted `initiateLogin`/`submitOtp` were removed for that reason).
   as a note on the survivor + a pointer note + a status PATCH. Empty reads "No
   other open tickets found."; the internal names (`taDupPanel`,
   `renderDuplicates`, `duplicateCache`) still say duplicate.
-- **Per-conversation controls** — 🌐 Google translate and 🤖 AI translate,
-  injected into each conversation header by a 1.5s polling loop (Desk re-renders
-  the list on SPA nav and lazy load).
+- **Zia translation** — both translate buttons call Zia's own
+  `POST /ziagpt/assistance` via `zdPost` (`ziaTranslate`) — no Google/Groq, no
+  backend, not gated by `AI_ENABLED`. `language` is Zia's uppercase enum; see
+  `tasks/zoho-endpoints.md`.
+  - **Reply** — `🌐 Translate` beside Desk's Save draft (`injectReplyTranslate`,
+    from `tendComposer`). Every click opens a small picker (`pickReplyLanguage`)
+    preselected with the member's language, so Enter confirms but any language,
+    English included, can be chosen. The preselect (`replyLanguageFor`) is the
+    preferred language, else the member's country (`ZIA_LANGUAGE_BY_COUNTRY`,
+    separate from `ZIA_LANGUAGES` because country and language codes collide:
+    AR, CA, UK), else nothing. TA's language field can hold a country ("France"),
+    so `ZIA_LANGUAGES` maps names, countries and ISO codes. Translates the text
+    above the signature (`sign_holder::start`) and inserts the result at the top
+    of the reply, then a `*****` separator, then the agent's original.
+  - **Per-message** — 🌐 on each conversation entry, injected by a 1.5s polling
+    loop (Desk re-renders the list on SPA nav and lazy load). Translates to
+    English line by line in batches (`translateChatLines`; Zia is an LLM, so a
+    batch whose line count changed is redone one line at a time), shown under the
+    message with 📋 Post as note. The body is resolved at click time
+    (`visibleConvBody`): an email holds a collapsed preview and the full body,
+    and Desk hides one's container on expand/collapse — a box attached at
+    inject time vanished with it (fixed 0.36.1). A stranded box is rebuilt on
+    the next click. On emails the button lives in Desk's hover-only "more"
+    wrapper, so it carries `visibility:visible` to show without hovering.
 - **Supplier email** — entirely client-side; recipient from
   `bookingData.supplier`, body built in the overlay, sent via Desk's `sendReply`
   from the agent's session. From + To only — no CC field, and no subject box

@@ -50,6 +50,22 @@ the public `desk.zoho.com/api/v1` host or an OAuth token.
 `GET /agents/me` does **not** exist (404). Resolve the logged-in agent by matching
 against `/agents`.
 
+### Priority, team, assignee — measured live 2026-09-17 (ticket 584425, restored)
+
+| Call | Notes |
+|---|---|
+| `GET /organizationFields?module=tickets` | `{data:[field…]}`; the `apiName:"priority"` field is a Picklist whose `allowedValues` are `{value, colorCode}`: `-None-`, High, Medium, Low, Urgent, EMERGENCY. Org-configurable — read it, don't hardcode |
+| `GET /agents?limit=100&from=n&status=ACTIVE&departmentIds={id}` | paged by 100 (`from` is 1-based). Agent `id` is what `assigneeId` takes. Also `isLightAgent`, `isZiaAgent`, `isConfirmed`, `rolePermissionType`. Customer Support: 121 active, 7 light, 2 Zia, 1 unconfirmed |
+| `GET /departments/{id}/teams` | `{teams:[{id, name, agents:[agentId…], derivedAgents, subTeams, departmentId}]}` — 14 teams. `GET /teams` returns the same; `GET /teams?departmentId=` is 422 |
+| `PATCH /tickets/{id}` `{priority}` | a value sets it; **`null` clears it**; `"-None-"` is stored as that literal string (reads back `"-None-"`, not null) |
+| `PATCH /tickets/{id}` `{teamId, assigneeId}` | both kept when the agent is a member of the team |
+| same, agent **not** in the team | **200, and the assignee is silently dropped** (`assigneeId` reads back null). Never trust the status — compare the response |
+| `PATCH /tickets/{id}` `{assigneeId: null}` / `{teamId: null}` | unassigns / clears the team; the other field is untouched |
+
+A ticket read carries `priority`, `teamId`, `assigneeId` (null when unset) and
+`departmentId`; the full ticket does not embed an `assignee` object, so names come
+from `/agents`. The PATCH response is the updated ticket.
+
 ### Reading a ticket's text — three traps
 
 1. **`ticket.description` is often `null`.** Thread text is the normal source, not
@@ -539,3 +555,21 @@ Setup → Channels → Email → Advanced Configuration answers **"You do not ha
 permission to access this page"** on an agent account. Whatever quote setting
 lives there cannot be read or flipped from here, which is why the overlay owns
 this.
+
+## Ticket Type custom field
+`cf_ticket_type` (label "Ticket Type", custom Picklist). Read as `ticket.cf.cf_ticket_type` (null when unset); write `PATCH /tickets/{id}` with `{ cf: { cf_ticket_type: 'Reservation' } }`. Value is singular `Reservation`. `classification` is a separate standard field (Question, Problem, Feature, Others, General Support, Travel Support, Financial Support).
+
+## Zia reply translation (measured 2026-10-18, #613421)
+What Desk's own Writing Assistance → Translate calls. Same-origin, so `zdPost` works; no Google/Groq.
+
+`POST /ziagpt/assistance`
+Body `{ content: "<plain text, \n lines>", actions: [{ type: "TRANSLATE", language: "FRENCH" }], departmentId }`
+Response `{ result: { language, text }, service: { model: "zlabs-qwen35-122B-v1", type: "ZOHO" } }`. `text` is HTML-escaped (`&apos;`).
+
+`language` is a strict uppercase enum. 422 INVALID_DATA on `French`, `fr`, `FRANCE`, `CHINESE`.
+- 200: ENGLISH FRENCH SPANISH PORTUGUESE GERMAN ITALIAN DUTCH RUSSIAN POLISH TURKISH ARABIC JAPANESE KOREAN CHINESE_SIMPLIFIED CHINESE_TRADITIONAL HINDI GREEK HEBREW ROMANIAN CZECH SWEDISH DANISH HUNGARIAN UKRAINIAN VIETNAMESE THAI INDONESIAN MALAY FILIPINO TAGALOG URDU TAMIL CROATIAN SLOVAK SLOVENIAN
+- 400 LANGUAGE_NOT_SUPPORTED: FINNISH NORWEGIAN BULGARIAN PERSIAN BENGALI SERBIAN ESTONIAN LATVIAN LITHUANIAN
+- 422: SWAHILI. Untested (hit 429): CATALAN MONGOLIAN ALBANIAN.
+- ~20 calls in a few seconds → 429.
+
+Zia sends only the text above the signature, which the editor brackets with `<div title="sign_holder::start">` … `<div title="sign_holder::end">`.
